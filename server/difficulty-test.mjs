@@ -80,6 +80,7 @@ async function run() {
     assert(q1.cached === false, '难度1首次生成');
     const p1 = prompts.find(p => p.includes('【1档·识记】'));
     assert(p1 && p1.includes('严格按该档位出题'), '难度1提示词带识记档要求');
+    assert(p1.includes('【本课题型】principle'), '难度1首题走原理题题型');
 
     const q1Again = await post('/api/questions', { node_id: point.id, difficulty: 1 });
     assert(q1Again.cached === true, '同难度无 regenerate 时复用缓存');
@@ -88,6 +89,7 @@ async function run() {
     const q1Regen = await post('/api/questions', { node_id: point.id, difficulty: 1, regenerate: true });
     assert(q1Regen.cached === false, 'regenerate 跳过缓存重新生成');
     assert(prompts.length === before + 1, 'regenerate 触发了一次模型调用');
+    assert(prompts[prompts.length - 1].includes('【本课题型】concept'), '同档换题轮换到概念辨析题型');
 
     const q2 = await post('/api/questions', { node_id: point.id, difficulty: 2, regenerate: true });
     assert(q2.cached === false, '难度2切档重新生成');

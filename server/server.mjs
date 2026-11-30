@@ -310,26 +310,64 @@ function promptBuildList(domainName, levelDesc) {
 要求：3~5 个知识面，每个知识面 3~6 个知识点，知识点要具体、可出题、贴合兴趣学习场景。`;
 }
 
-// 难度阶梯：把「1~5 档」翻译成模型可执行的差异维度，不能只写一个数字
+// 难度阶梯：把「1~5 档」翻译成模型可执行的差异维度，不能只写一个数字。
+// 注意：早期版本 2~5 档都写「给个情境/换种说法」，叠加"生活化"要求后模型稳定地产出比喻题。
+// 现在把题型单独交给 FRAMINGS 轮换，这里只描述认知负荷，并明确禁止用比喻代替原理。
 function difficultySpec(d) {
   const specs = {
-    1: '【1档·识记】直接考定义、事实或术语对应；题干把关键条件说清楚，选项彼此差异明显，不需要推理，辨认即可选出。',
-    2: '【2档·理解】考概念辨析与解释；题干换一种说法或给一个简短情境，选项中要有 1~2 个相似但含义不同的干扰项，真懂才能区分。',
-    3: '【3档·应用】考迁移使用；题干给一个具体场景或案例，需要把知识点用起来（判断、计算、选择方案、预测结果），干扰项贴近常见误区。',
-    4: '【4档·分析】考多步推理与边界；题干含复合条件或需要拆解因果/结构，选项含强干扰项（似是而非、只对一半），必须排除与权衡。',
-    5: '【5档·综合】考跨域迁移与反例；题干给新颖或相反情境，需综合多个条件、识别隐含前提或反例，选项差异细微，必须深入推敲。',
+    1: '【1档·识记】直接考定义、事实或术语对应；题干把关键条件说清楚，选项彼此差异明显，不需要推理，辨认即可选出。不套故事、不设场景、不打比方。',
+    2: '【2档·理解】考概念辨析与解释；换一种准确说法问「为什么/适用边界」，选项中要有 1~2 个相似但含义不同的干扰项，真懂才能区分。可用简短真实例子，但不要用比喻代替解释。',
+    3: '【3档·应用】考迁移使用；题干给一个真实、可验证的具体场景（工作、生活、学习中的实际情形），需要把知识点用起来（判断、计算、选择方案、预测结果）。不要为了生动而虚构比方，不得编造数据、出处或实验结论。',
+    4: '【4档·分析】考多步推理与边界；题干含复合条件或需要拆解因果/结构，选项含强干扰项（似是而非、只对一半），必须排除与权衡。不要用比喻代替推理。',
+    5: '【5档·综合】考跨域迁移与反例；题干给新颖或相反情境，需综合多个条件、识别隐含前提或反例，选项差异细微。只有题型明确要求「结构类比」时才允许打比方。',
   };
   return specs[d] || specs[1];
 }
 
-function promptMakeQuestion(nodeName, level, difficulty, interests, avoidStems = []) {
-  const scene = interests ? `，尽量融入这些兴趣场景：${interests}` : '';
+// 题型轮换（不落库）：每档 2~3 种主题型，用该知识点同档已出题数做种子轮转。
+// 低档原理题、中档真实场景、高档才允许类比，避免模型每次都挑最省事的比喻。
+const FRAMINGS = {
+  1: [
+    { key: 'principle', spec: '原理直问：问这条规律本身说了什么、关键条件与构成是什么。题干只陈述知识本身，不套故事、场景或比方。' },
+    { key: 'concept', spec: '术语对应与事实辨认：给出准确描述或术语，问对应关系；选项差异清楚，不需要推理。' },
+  ],
+  2: [
+    { key: 'principle', spec: '原理解释：换一种准确说法问「为什么/机制是什么」，不套故事；干扰项是相似但含义不同的表述。' },
+    { key: 'boundary', spec: '概念辨析：考这条原理的适用范围或与其他概念的边界，问「什么情况下成立/不成立」。' },
+  ],
+  3: [
+    { key: 'scenario', spec: '真实场景应用：题干给一个真实可验证的具体情形，必须用到本知识点才能判断或选择。不要为了像而打比方，不得虚构名人名言或实验结论。' },
+    { key: 'misconception', spec: '误区判断：围绕最常见的错误理解设问，让真懂的人才能识别哪里错了。可用简短真实例子，但不作比喻。' },
+  ],
+  4: [
+    { key: 'causal', spec: '因果与结构拆解：题干含复合条件，要拆解因果链或结构层次，选项含只对一半的强干扰项。不要用比喻代替推理。' },
+    { key: 'boundary', spec: '边界与权衡：问两个条件冲突时如何取舍、何时该用何时不该用，必须排除似是而非的选项。' },
+  ],
+  5: [
+    { key: 'transfer', spec: '跨域迁移：把原理用到一个新领域的具体问题，考识别隐含结构；不要只换个说法。' },
+    { key: 'counterexample', spec: '反例检验：给一个看似合理的推断，问哪个事实能推翻它，识别隐含前提。' },
+    { key: 'analogy', spec: '结构类比：唯一允许打比方的题型——两件事表面无关但内部结构同构，要指出对应关系；比方必须贴切且能映射回原理。' },
+  ],
+};
+function framingFor(difficulty, count) {
+  const list = FRAMINGS[difficulty] || FRAMINGS[1];
+  return list[Math.max(0, count) % list.length];
+}
+const framingLine = (framing) => framing
+  ? `\n【本课题型】${framing.key}：${framing.spec}\n题型要求优先于泛泛的「生活化」；真实场景指可验证的实际情形，不等于比喻。`
+  : '';
+const sceneOf = (interests) => interests
+  ? `，可融入这些兴趣场景（只作真实背景，不要打比方）：${interests}`
+  : '';
+
+function promptMakeQuestion(nodeName, level, difficulty, interests, avoidStems = [], framing = null) {
+  const scene = sceneOf(interests);
   const avoid = avoidStems.length
-    ? `\n避免与这些已出过的题目重复（换角度、换情境、换问法）：\n${avoidStems.map((s, i) => `${i + 1}. ${s}`).join('\n')}`
+    ? `\n避免与这些已出过的题目重复（换角度、换问法）：\n${avoidStems.map((s, i) => `${i + 1}. ${s}`).join('\n')}`
     : '';
   return `你是一位出题老师。请围绕知识点「${nodeName}」（认知层级 ${level}）出一道题${scene}。${avoid}
-难度要求：${difficultySpec(difficulty)}
-必须严格按该档位出题：不同档位在情境复杂度、推理步数与干扰项强度上要有明显差别，不得只是把题干换个说法。认知层级是知识点本身的属性，难度档由上面的要求决定。
+难度要求：${difficultySpec(difficulty)}${framingLine(framing)}
+必须严格按该档位出题，同时遵守本课题型：不同档位在推理步数与干扰项强度上要有明显差别，不得只是把题干换个说法；不要为了"生动"把原理套进比喻里。认知层级是知识点本身的属性，难度档由上面的要求决定。
 输出严格 JSON（不要 markdown）：
 {"type":"single","stem":"题干","options":["选项A","选项B","选项C","选项D"],"answer":"A","explanation":"解析，简洁讲清为什么"}
 type 只在 "single"（单选）和 "judge"（判断）中选；judge 时 options 为 ["正确","错误"]，answer 为 "正确" 或 "错误"。题干自然、生活化、无应试感。`;
@@ -344,16 +382,26 @@ const BRIDGE_TYPES = {
   contrast: '边界对照：两个知识点容易混淆，题眼是划清各自适用边界，判断何时用哪个',
   counterexample: '反例检验：用另一个领域的情况推翻"看起来对"的推断，识别隐含前提',
 };
-function bridgeTypeOf(v) {
-  return Object.prototype.hasOwnProperty.call(BRIDGE_TYPES, v) ? v : 'auto';
+// auto 不再总挑结构类比：按难度轮转桥接方式，每档候选不同
+const BRIDGE_ROTATION = {
+  1: ['contrast', 'transfer'],
+  2: ['contrast', 'transfer', 'analogy'],
+  3: ['transfer', 'contrast', 'analogy'],
+  4: ['counterexample', 'transfer', 'contrast'],
+  5: ['counterexample', 'analogy', 'transfer'],
+};
+function bridgeTypeOf(v, difficulty = 3, count = 0) {
+  if (Object.prototype.hasOwnProperty.call(BRIDGE_TYPES, v)) return v;
+  const list = BRIDGE_ROTATION[difficulty] || BRIDGE_ROTATION[3];
+  return list[Math.max(0, count) % list.length];
 }
 
-function promptBridgeQuestion(primary, related, level, difficulty, interests, bridgeType, avoidStems = []) {
+function promptBridgeQuestion(primary, related, level, difficulty, interests, bridgeType, avoidStems = [], framing = null) {
   const relDesc = related.map((n, i) =>
     `${i + 1}. 「${n.name}」${n.domain_name ? `（领域：${n.domain_name}）` : ''}（认知层级 ${n.cognitive_level || 1}）`).join('\n');
-  const scene = interests ? `，尽量融入这些兴趣场景：${interests}` : '';
+  const scene = sceneOf(interests);
   const avoid = avoidStems.length
-    ? `\n避免与这些已出过的题重复（换角度、换情境、换问法）：\n${avoidStems.map((s, i) => `${i + 1}. ${s}`).join('\n')}`
+    ? `\n避免与这些已出过的题重复（换角度、换问法）：\n${avoidStems.map((s, i) => `${i + 1}. ${s}`).join('\n')}`
     : '';
   return `你是一位擅长「知识迁移」的出题老师。请出一道真正把两个知识点焊在一起的题${scene}。${avoid}
 
@@ -361,17 +409,18 @@ function promptBridgeQuestion(primary, related, level, difficulty, interests, br
 【关联知识点（考场/工具）】
 ${relDesc}
 【桥接方式】${BRIDGE_TYPES[bridgeType]}
-难度要求：${difficultySpec(difficulty)}
+难度要求：${difficultySpec(difficulty)}${framingLine(framing)}
 
 硬性要求：
 - 关联知识点必须参与解题：它是情境、工具、类比对象或反例来源，不能只是并列出现；只靠主知识点或只靠关联知识点都应该答不对。
 - 题干里要写出能让学习者认出这两个知识点的线索，不得凭空编造具体数据、出处或实验结论。
 - 解析必须点明「桥」是什么：两者共享的结构或可迁移的方法，以及为什么不能只靠其中一个知识点作答。
-- 不同档位在情境复杂度、推理步数与干扰项强度上要有明显差别。
+- 只有桥接方式明确是「结构类比」时才允许打比方；其余桥接方式要用两知识点本身的语言陈述，别把原理套进比喻里。
+- 不同档位在推理步数与干扰项强度上要有明显差别。
 
 输出严格 JSON（不要 markdown）：
 {"type":"single","stem":"题干","options":["选项A","选项B","选项C","选项D"],"answer":"A","explanation":"简洁解析，点明桥接关系","bridge":"一句话说清两个知识点的桥接点","bridge_type":"${bridgeType}"}
-type 只在 "single"（单选）和 "judge"（判断）中选；judge 时 options 为 ["正确","错误"]，answer 为 "正确" 或 "错误"。题干自然、生活化、无应试感。`;
+type 只在 "single"（单选）和 "judge"（判断）中选；judge 时 options 为 ["正确","错误"]，answer 为 "正确" 或 "错误"。题干自然、无应试感。`;
 }
 
 function promptExplain(question, userAnswer, isCorrect) {
@@ -488,11 +537,11 @@ ${outline}
 资料正文：
 ${src.slice(0, 20000)}`;
 }
-function promptMaterialQuestion(nodeName, level, difficulty, chunks, interests) {
+function promptMaterialQuestion(nodeName, level, difficulty, chunks, interests, framing = null) {
   const picked = chunks.slice(0, 6).map(c => `[${c.idx}] ${c.heading}\n${c.content.slice(0, 900)}`).join('\n\n');
-  return `你是一位出题老师。请只根据资料，围绕知识点「${nodeName}」（认知层级 ${level}）出一道题${interests ? `，尽量融入：${interests}` : ''}。
-难度要求：${difficultySpec(difficulty)}
-严格按该档位出题，不同档位在情境复杂度、推理步数与干扰项强度上要有明显差别。
+  return `你是一位出题老师。请只根据资料，围绕知识点「${nodeName}」（认知层级 ${level}）出一道题${sceneOf(interests)}。
+难度要求：${difficultySpec(difficulty)}${framingLine(framing)}
+严格按该档位和本课题型出题，不同档位在推理步数与干扰项强度上要有明显差别；不要用比喻代替资料里的原理解释。
 输出严格 JSON（不要 markdown）：
 {"type":"single","stem":"题干","options":["选项A","选项B","选项C","选项D"],"answer":"选项原文","explanation":"解析，必须引用资料编号如[2]，简洁","chunk_index":资料编号整数}
 type 只能 single 或 judge；judge 时 options 为 ["正确","错误"]，answer 为 "正确" 或 "错误"；answer 必须是某个选项原文；题干自然、无应试感；涉及争议主张必须写"根据文章"。
@@ -1214,7 +1263,10 @@ routes['POST /api/questions'] = async (req, res) => {
   } else if (rawRelated.length) {
     return json(res, 400, { error: '关联知识点不可用（不能与主知识点相同）' });
   }
-  const bridgeType = relatedNodes.length ? bridgeTypeOf(b.bridge_type) : '';
+  // 题型/桥接轮换种子：同节点同档已出题数（不落库，读现有题库即可）
+  const framingCount = db.prepare('SELECT COUNT(*) AS n FROM question WHERE node_id = ? AND difficulty = ?').get(node.id, difficulty).n;
+  const framing = framingFor(difficulty, framingCount);
+  const bridgeType = relatedNodes.length ? bridgeTypeOf(b.bridge_type, difficulty, framingCount) : '';
   if (b.type === 'order' && relatedNodes.length) return json(res, 400, { error: '排序题暂不支持跨领域组题' });
   const relKey = JSON.stringify(relatedIds);
   limitOrThrow(req, forceNew || regenerate ? 'question-new' : 'question', forceNew || regenerate ? 12 : 40, 60 * 1000);
@@ -1243,10 +1295,10 @@ routes['POST /api/questions'] = async (req, res) => {
         : [];
       const interests = getSetting('interests') || '';
       const prompt = relatedNodes.length
-        ? promptBridgeQuestion({ name: node.name }, relatedNodes, node.cognitive_level, difficulty, interests, bridgeType, avoidStems)
+        ? promptBridgeQuestion({ name: node.name }, relatedNodes, node.cognitive_level, difficulty, interests, bridgeType, avoidStems, framing)
         : wantOrder
           ? promptMakeOrderQuestion(node.name, node.cognitive_level, difficulty, interests)
-          : promptMakeQuestion(node.name, node.cognitive_level, difficulty, interests, avoidStems);
+          : promptMakeQuestion(node.name, node.cognitive_level, difficulty, interests, avoidStems, framing);
       const content = await llmChat([{ role: 'user', content: prompt }], { json: true });
       const q = JSON.parse(content);
       // 模型输出不可信：结构、数量、长度都要校验后再落库
@@ -1900,9 +1952,10 @@ routes['POST /api/materials/:id/questions'] = async (req, res, m) => {
     const picked = retrieveChunks(chunks, node.name, 6);
     try {
       const wantOrder = b.type === 'order';
+      const framingCount = db.prepare('SELECT COUNT(*) AS n FROM question WHERE node_id = ? AND difficulty = ?').get(node.id, difficulty).n;
       const prompt = wantOrder
         ? promptMakeOrderQuestion(node.name, node.cognitive_level, difficulty, interests, picked)
-        : promptMaterialQuestion(node.name, node.cognitive_level, difficulty, picked, interests);
+        : promptMaterialQuestion(node.name, node.cognitive_level, difficulty, picked, interests, framingFor(difficulty, framingCount + i));
       const content = await llmChat([{ role: 'user', content: prompt }], { json: true });
       const q = JSON.parse(content);
       if (!q || typeof q.stem !== 'string' || !q.stem.trim()) throw new Error('invalid stem');
