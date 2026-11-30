@@ -70,7 +70,7 @@ export default function App() {
   else if (pathname.startsWith('/domains/new')) page = <DomainNew />;
   else if (pathname.startsWith('/building/')) page = <Building domainId={pathname.split('/')[2]} />;
   else if (pathname.startsWith('/learn/')) page = (
-    <Learn domainId={pathname.split('/')[2]} focusNode={query.get('node')} focusQuestion={query.get('q')} />
+    <Learn domainId={pathname.split('/')[2]} focusNode={query.get('node')} focusQuestion={query.get('q')} mode={query.get('mode')} />
   );
   else if (pathname.startsWith('/map/')) page = <MapPage domainId={pathname.split('/')[2]} />;
   else if (pathname === '/review') page = <Review />;

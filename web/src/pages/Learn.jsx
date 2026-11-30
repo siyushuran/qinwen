@@ -16,7 +16,8 @@ const BRIDGE_LABEL = {
   auto: '自动选桥', analogy: '结构类比', transfer: '方法迁移', contrast: '边界对照', counterexample: '反例检验',
 };
 
-export default function Learn({ domainId, focusNode, focusQuestion }) {
+export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
+  const isReview = mode === 'review'; // 从今日复习队列进来：下一题走复习清单
   const [domain, setDomain] = useState(null);
   const [nodes, setNodes] = useState([]);
   const [question, setQuestion] = useState(null);
@@ -291,6 +292,22 @@ export default function Learn({ domainId, focusNode, focusQuestion }) {
     const target = idx >= 0 && nodes.length > 1 ? nodes[(idx + 1) % nodes.length] : nodes[0];
     ask(target.id, autoRef.current ? null : difficulty, { fresh: true });
   };
+
+  // 复习队列：实时重拉到期清单，刚答过的点已被推后到期会自动移出；空了就回复习页
+  const nextReviewQuestion = async () => {
+    try {
+      const r = await api('/api/review');
+      const next = (r.due || [])[0];
+      if (!next?.question?.id) {
+        toast('今日复习已完成', 'ok');
+        navigate('/review?done=1');
+        return;
+      }
+      navigate(`/learn/${next.domain_id}?q=${next.question.id}&node=${next.id}&mode=review`);
+    } catch (e) {
+      toast(e.message || '加载下一道复习题失败', 'err');
+    }
+  };
   const nextSimilar = () => {
     const node = nodes.find(n => n.id === question.node_id);
     ask(node.id, autoRef.current ? null : Math.min(5, difficulty + 1));
@@ -367,7 +384,7 @@ export default function Learn({ domainId, focusNode, focusQuestion }) {
           <>
             <div className="row between mb12" style={{ gap: 8, flexWrap: 'wrap' }}>
               <span className="chip" style={{ background: 'var(--grad-soft)' }}>{question.type === 'order' ? '排序题' : question.type === 'judge' ? '判断题' : '单选题'} · 难度 {question.difficulty}</span>
-              <span className="muted small">{nodeNameOf(question.node_id)}</span>
+              <span className="muted small">{isReview ? '🔁 复习队列 · ' : ''}{nodeNameOf(question.node_id)}</span>
             </div>
             {(question.related_node_ids || []).length > 0 && (
               <div className="cross-ribbon mb12">
@@ -540,10 +557,12 @@ export default function Learn({ domainId, focusNode, focusQuestion }) {
               </div>
             )}
 
-            {/* 答对后主推：出下一题 */}
-            {phase === 'done' && result?.is_correct && (
+            {/* 答后主推：复习队列走清单，普通练习只在答对后出下一题 */}
+            {phase === 'done' && (isReview ? (
+              <button className="btn primary block mt12" onClick={nextReviewQuestion}>➡️ 下一道复习题</button>
+            ) : result?.is_correct && (
               <button className="btn primary block mt12" onClick={nextQuestion}>➡️ 出下一题</button>
-            )}
+            ))}
 
             {/* 快捷操作 */}
             {phase === 'done' && (

@@ -1426,6 +1426,7 @@ routes['POST /api/attempts/:id/error-tags'] = async (req, res, m) => {
 
 // 复习队列（到期知识点）：先按薄弱度与逾期天数排优先级，而不是只按到期时间。
 // 近 7 天正确率越低、答错越多、逾期越久越靠前；没有近期数据的节点按"未知"居中。
+// 每个节点附带一道代表题：最近做错的优先，没有错题则取最近做过的一道题。
 routes['GET /api/review'] = (req, res) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
   const since = new Date(Date.now() - 7 * 86400000).toISOString();
@@ -1444,6 +1445,14 @@ routes['GET /api/review'] = (req, res) => {
     JOIN node nd ON nd.id = r.node_id
     LEFT JOIN recent ON recent.node_id = nd.id
     WHERE r.due_at <= ? AND nd.status = 'active'`).all(since, now());
+  // 代表题：优先最近一次做错的题，否则最近做过的题；只取题干预览，做题仍走 /api/questions/:id
+  const repStmt = db.prepare(`
+    SELECT q.id, q.stem, q.type, q.difficulty,
+           CASE WHEN a.is_correct = 0 THEN 1 ELSE 0 END AS was_wrong,
+           a.created_at AS attempted_at
+    FROM attempt a JOIN question q ON q.id = a.question_id
+    WHERE q.node_id = ?
+    ORDER BY was_wrong DESC, a.created_at DESC, a.id DESC LIMIT 1`);
   const stamp = Date.now();
   for (const r of rows) {
     const acc = r.recent_n ? r.recent_ok / r.recent_n : null;
@@ -1451,6 +1460,7 @@ routes['GET /api/review'] = (req, res) => {
     r.weakness = acc === null ? 0.5 : Math.round((1 - acc) * 100) / 100;
     const overdue = Math.max(0, (stamp - new Date(r.due_at).getTime()) / 86400000);
     r.priority = Math.round((overdue * 0.6 + r.weakness * 4 + Math.min(r.recent_wrong, 5) * 0.3) * 100) / 100;
+    r.question = repStmt.get(r.id) || null;
   }
   rows.sort((a, b) => b.priority - a.priority || String(a.due_at).localeCompare(String(b.due_at)));
   json(res, 200, { due: rows.slice(0, 50) });
