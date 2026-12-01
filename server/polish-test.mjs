@@ -92,11 +92,16 @@ async function run() {
     assert(genPrompt.includes('【题干与选项的文字要求'), '出题提示词带文字口径规则');
     assert(genPrompt.includes('干扰项要对应真实的常见错法'), '出题提示词带命题规范');
 
+    // 出题链路自动润色：生成后应立即调用润色，无需用户点按钮
+    assert(prompts.some(p => p.includes('校对练习题的文字编辑')), '出题后自动调用润色');
+    assert(q1.question.stem === '改写后的题干是什么？', '出题返回的题干已自动润色');
+    assert(q1.question.options[0] === '改写后的正确项', '出题返回的选项已自动润色');
+    assert(!('answer' in q1.question), '公开题目不带答案');
+
+    // 手动润色接口仍可用于存量题目（批量脚本依赖）
     const polished = await post(`/api/questions/${q1.question.id}/polish`);
     assert(polished.polished === true, '润色接口成功');
     assert(polished.question.stem === '改写后的题干是什么？', '题干已改写');
-    assert(polished.question.options[0] === '改写后的正确项', '选项已改写');
-    assert(!('answer' in polished.question), '公开题目不带答案');
 
     // 用改写后的正确项作答，必须判对：证明答案下标回填正确
     const attempt = await post('/api/attempts', {

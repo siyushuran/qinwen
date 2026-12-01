@@ -471,6 +471,55 @@ ${q.type === 'judge' ? '- 判断题选项固定为「正确」「错误」，原
 answer 的填写方式：单选题填正确项的字母（A/B/C/D）；判断题填 "正确" 或 "错误"；排序题填按顺序排列的选项原文数组。必须指回原题同一个正确答案。`;
 }
 
+// 校验润色输出并把答案按原下标回填，返回可直接落库的文字字段。
+// 出题自动生成和手动润色共用同一套判题安全规则：选项数量不变、答案位置不变。
+function applyPolishedText(original, r) {
+  if (!r || typeof r !== 'object' || typeof r.stem !== 'string' || !r.stem.trim()) throw new Error('invalid stem');
+  if (!Array.isArray(r.options)) throw new Error('invalid options');
+  const options = r.options.filter(o => typeof o === 'string' && o.trim()).map(o => o.trim().slice(0, 300)).slice(0, 6);
+  const isOrder = original.type === 'order';
+  const oldOptions = Array.isArray(original.options) ? original.options : [];
+  const oldIdx = isOrder
+    ? parseOrderAnswer(original.answer).map(a => oldOptions.indexOf(a))
+    : [answerIndex(original.answer, oldOptions, true)];
+  if (oldIdx.length < 1 || oldIdx.some(i => i < 0)) throw new Error('original answer not locatable');
+  if (options.length !== oldOptions.length || new Set(options).size !== options.length) throw new Error('option count or duplicates changed');
+  let answer;
+  if (isOrder) {
+    const steps = parseOrderAnswer(r.answer);
+    const idx = steps.map(s => options.indexOf(s));
+    if (steps.length !== oldIdx.length || idx.some(i => i < 0) || idx.join(',') !== oldIdx.join(',')) throw new Error('order answer changed');
+    answer = JSON.stringify(steps);
+  } else if (original.type === 'judge') {
+    const pos = answerIndex(r.answer, ['正确', '错误'], true);
+    if (pos !== oldIdx[0]) throw new Error('judge answer changed');
+    options.splice(0, options.length, '正确', '错误');
+    answer = pos === 0 ? '正确' : '错误';
+  } else {
+    const pos = answerIndex(r.answer, options, true);
+    if (pos !== oldIdx[0]) throw new Error('answer position changed');
+    answer = options[pos]; // 存选项原文，避免选项文本变化后字母与新选项对不上
+  }
+  const explanation = typeof r.explanation === 'string' && r.explanation.trim()
+    ? r.explanation.trim().slice(0, 4000) : (original.explanation || '');
+  return { stem: r.stem.trim().slice(0, 1000), options, answer, explanation };
+}
+
+// 出题链路自动润色：生成后立刻过一遍文字，失败时回退原文，不让整道题生成失败。
+async function autoPolish(q, nodeName, relatedNodes = []) {
+  try {
+    const content = await llmChat([{ role: 'user', content: promptPolishQuestion(q, nodeName) }], { json: true, temperature: 0.5 });
+    const polished = applyPolishedText(q, JSON.parse(content));
+    // 跨领域题改写后仍需真的提到关联知识点，否则桥退化成两张皮
+    const body = `${polished.stem}\n${polished.explanation}\n${typeof q.bridge === 'string' ? q.bridge : ''}`;
+    if (relatedNodes.some(rn => !mentionsNode(body, rn.name))) throw new Error('bridge lost after polish');
+    return { ...q, ...polished };
+  } catch (e) {
+    console.error('[qingwen] 自动润色失败，回退原文', e.message);
+    return q;
+  }
+}
+
 function promptExplain(question, userAnswer, isCorrect) {
   return `你是一位耐心的陪练老师。用户作答了下面这道题，判定结果：${isCorrect ? '答对' : '答错'}。
 题目：${question.stem}
@@ -960,7 +1009,7 @@ const routes = {};
 // 健康检查
 routes['GET /api/health'] = (req, res) => json(res, 200, {
   ok: true, model_configured: modelAvailable(), time: now(),
-  build: '2026-12-01.1', advice_version: 2, polish_version: 1,
+  build: '2026-12-01.2', advice_version: 2, polish_version: 2,
 });
 
 // 鉴权
@@ -1254,8 +1303,7 @@ routes['POST /api/questions/:id/polish'] = async (req, res, m) => {
   if (!original) return json(res, 404, { error: '题目不存在' });
   if (!modelAvailable()) return json(res, 500, { error: '模型未配置：请先在设置页填写模型配置' });
   const oldOptions = original.options;
-  const isOrder = original.type === 'order';
-  const oldIdx = isOrder
+  const oldIdx = original.type === 'order'
     ? parseOrderAnswer(original.answer).map(a => oldOptions.indexOf(a))
     : [answerIndex(original.answer, oldOptions, true)];
   // 库里若已有无法定位答案的脏数据，润色无法保证判题不变，直接拒绝
@@ -1264,37 +1312,10 @@ routes['POST /api/questions/:id/polish'] = async (req, res, m) => {
     try {
       const prompt = promptPolishQuestion(original, original.node_name);
       const content = await llmChat([{ role: 'user', content: prompt }], { json: true, temperature: 0.5 });
-      const r = JSON.parse(content);
-      if (!r || typeof r !== 'object' || typeof r.stem !== 'string' || !r.stem.trim()) throw new Error('invalid stem');
-      if (!Array.isArray(r.options)) throw new Error('invalid options');
-      const options = r.options.filter(o => typeof o === 'string' && o.trim())
-        .map(o => o.trim().slice(0, 300)).slice(0, 6);
-      // 选项数量必须一致，顺序含义不能变，否则下标回填会把正确答案挪到别的选项上
-      if (options.length !== oldOptions.length) throw new Error('option count changed');
-      if (new Set(options).size !== options.length) throw new Error('duplicate options');
-      let answer;
-      if (isOrder) {
-        const steps = parseOrderAnswer(r.answer);
-        const idx = steps.map(s => options.indexOf(s));
-        if (steps.length !== oldIdx.length || idx.some(i => i < 0)) throw new Error('invalid order answer');
-        if (idx.join(',') !== oldIdx.join(',')) throw new Error('answer order changed');
-        answer = JSON.stringify(steps);
-      } else if (original.type === 'judge') {
-        answer = ['正确', '错误', 'A', 'B'].includes(String(r.answer || '').trim()) ? String(r.answer).trim() : original.answer;
-        const newPos = answerIndex(answer, ['正确', '错误'], true);
-        if (newPos !== oldIdx[0]) throw new Error('judge answer changed');
-        options.splice(0, options.length, '正确', '错误');
-        answer = newPos === 0 ? '正确' : '错误';
-      } else {
-        const pos = answerIndex(r.answer, options, true);
-        if (pos !== oldIdx[0]) throw new Error('answer position changed');
-        answer = options[pos]; // 存选项原文，避免选项文本变化后字母与新选项对不上
-      }
-      const explanation = typeof r.explanation === 'string' && r.explanation.trim()
-        ? r.explanation.trim().slice(0, 4000) : original.explanation;
+      const p = applyPolishedText(original, JSON.parse(content));
       const updated = transaction(() => {
         db.prepare(`UPDATE question SET stem = ?, options = ?, answer = ?, explanation = ?, prompt_ver = ? WHERE id = ?`)
-          .run(r.stem.trim().slice(0, 1000), JSON.stringify(options), answer, explanation, `${original.prompt_ver || 'v1'}-polish`, id);
+          .run(p.stem, JSON.stringify(p.options), p.answer, p.explanation, `${original.prompt_ver || 'v1'}-polish`, id);
         return db.prepare(`SELECT * FROM question WHERE id = ?`).get(id);
       });
       return json(res, 200, { question: publicQuestion(updated), polished: true });
@@ -1464,13 +1485,18 @@ routes['POST /api/questions'] = async (req, res) => {
         // 答案必须能定位到某个选项，否则这道题永远判错；这类脏数据宁可不落库
         if (answerIndex(answer, options, true) < 0) throw new Error('answer not in options');
       }
+      // 出题自动生成：生成后自动润色文字，判题信息由 applyPolishedText 按下标回填。
+      // 润色失败回退原文，保证出题本身不会因为文字润色而失败。
+      const forPolish = { type, stem: q.stem, options, answer, explanation: q.explanation, bridge };
+      const polished = await autoPolish(forPolish, node.name, relatedNodes);
+      const verBase = relatedNodes.length ? `${PROMPT_VER}-bridge-${bridgeType}` : wantOrder ? PROMPT_VER + '-order' : PROMPT_VER;
+      const ver = polished !== forPolish ? `${verBase}-polish` : verBase;
       row = transaction(() => {
-        const ver = relatedNodes.length ? `${PROMPT_VER}-bridge-${bridgeType}` : wantOrder ? PROMPT_VER + '-order' : PROMPT_VER;
         const r = db.prepare(`INSERT INTO question (node_id, type, difficulty, stem, options, answer, explanation,
           model, prompt_ver, created_at, related_node_ids, bridge_type, bridge)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-          .run(node.id, type, difficulty, q.stem.slice(0, 1000), JSON.stringify(options), answer,
-            typeof q.explanation === 'string' ? q.explanation.slice(0, 4000) : '', llmConfig().chat_model, ver, now(),
+          .run(node.id, type, difficulty, polished.stem.slice(0, 1000), JSON.stringify(polished.options), polished.answer,
+            typeof polished.explanation === 'string' ? polished.explanation.slice(0, 4000) : '', llmConfig().chat_model, ver, now(),
             relKey, bridgeType, bridge);
         const inserted = db.prepare('SELECT * FROM question WHERE id = ?').get(r.lastInsertRowid);
         saveProgress(node.domain_id, node.id, inserted.id, difficulty);

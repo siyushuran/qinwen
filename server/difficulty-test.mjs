@@ -88,8 +88,9 @@ async function run() {
     const before = prompts.length;
     const q1Regen = await post('/api/questions', { node_id: point.id, difficulty: 1, regenerate: true });
     assert(q1Regen.cached === false, 'regenerate 跳过缓存重新生成');
-    assert(prompts.length === before + 1, 'regenerate 触发了一次模型调用');
-    assert(prompts[prompts.length - 1].includes('【本课题型】concept'), '同档换题轮换到概念辨析题型');
+    // 出题一次会触发两次模型调用：生成 + 自动润色
+    assert(prompts.length === before + 2, 'regenerate 触发出题与自动润色两次模型调用');
+    assert(prompts.slice(before).some(p => p.includes('【本课题型】concept')), '同档换题轮换到概念辨析题型');
 
     const q2 = await post('/api/questions', { node_id: point.id, difficulty: 2, regenerate: true });
     assert(q2.cached === false, '难度2切档重新生成');
