@@ -303,6 +303,23 @@ async function llmChat(messages, opts = {}) {
 // ---------- 三条核心 Prompt（方案 7.2，带版本号） ----------
 const PROMPT_VER = getSetting('prompt_ver') || 'v1';
 
+// 题干与选项的文字口径，与学科、领域无关，所有出题入口共用。
+// 合成三套规则：活人感写作管住机构腔和模型腔，去味改写管住模板腔，
+// 命题规范管住题干自足、答案唯一和干扰项质量。这里只约束文字，不改难度与题型轮换。
+const QUESTION_CRAFT_RULES = `
+【题干与选项的文字要求（所有学科、所有题型都适用）】
+- 用日常说法把要问的事讲清楚。先给出关键条件和动作，再补背景。不要用"众所周知""在……的背景下""随着……的发展"开场。
+- 题干自己要说得完整，不看选项也知道在问什么。设问指向一件具体的事，别写"下列说法正确的是"这类空泛要求。
+- 判断直接从正面说出来，不要绕"不是……而是……""看似……其实……""说到底""值得注意的是""从某种意义上说"这类翻案和抬价句式。
+- 题干不要用破折号，也不要用冒号引出讲解。公式、比例、时刻等必需的冒号除外，需要停顿时换成句号或逗号。
+- 题干不要写三项以上的整齐排比，也不要让"时间""规则""成长"这类抽象名词去做具体动作。
+- 不用汇报腔和模型爱用的词，例如"赋能""抓手""底层逻辑""闭环""认知升级""真正重要的是"。
+- 四个选项语气和长度尽量接近，正确项不要系统性地更长或更短。选项别写成口号、广告词或心灵鸡汤。
+- 干扰项要对应真实的常见错法，比如概念混淆、符号漏掉、张冠李戴，不要一眼就假凑数的项。不要用"以上都对""以上都不对"。
+- 场景只在解题确实要用时才出现。不要为了生动堆砌无关细节，不要编造数据、出处、名言或实验结果。
+- 解析先给结论，再用两三句讲清依据。不要复述题干，不要写"综上所述"式的空话。
+`;
+
 function promptBuildList(domainName, levelDesc) {
   return `你是一位知识体系拆解教练。用户想学习「${domainName}」，当前基础：${levelDesc || '未特别说明'}。
 请把该领域拆成知识清单，输出严格 JSON（不要 markdown）：
@@ -368,6 +385,7 @@ function promptMakeQuestion(nodeName, level, difficulty, interests, avoidStems =
   return `你是一位出题老师。请围绕知识点「${nodeName}」（认知层级 ${level}）出一道题${scene}。${avoid}
 难度要求：${difficultySpec(difficulty)}${framingLine(framing)}
 必须严格按该档位出题，同时遵守本课题型：不同档位在推理步数与干扰项强度上要有明显差别，不得只是把题干换个说法；不要为了"生动"把原理套进比喻里。认知层级是知识点本身的属性，难度档由上面的要求决定。
+${QUESTION_CRAFT_RULES}
 输出严格 JSON（不要 markdown）：
 {"type":"single","stem":"题干","options":["选项A","选项B","选项C","选项D"],"answer":"A","explanation":"解析，简洁讲清为什么"}
 type 只在 "single"（单选）和 "judge"（判断）中选；judge 时 options 为 ["正确","错误"]，answer 为 "正确" 或 "错误"。题干自然、生活化、无应试感。`;
@@ -418,9 +436,39 @@ ${relDesc}
 - 只有桥接方式明确是「结构类比」时才允许打比方；其余桥接方式要用两知识点本身的语言陈述，别把原理套进比喻里。
 - 不同档位在推理步数与干扰项强度上要有明显差别。
 
+${QUESTION_CRAFT_RULES}
 输出严格 JSON（不要 markdown）：
 {"type":"single","stem":"题干","options":["选项A","选项B","选项C","选项D"],"answer":"A","explanation":"简洁解析，点明桥接关系","bridge":"一句话说清两个知识点的桥接点","bridge_type":"${bridgeType}"}
 type 只在 "single"（单选）和 "judge"（判断）中选；judge 时 options 为 ["正确","错误"]，answer 为 "正确" 或 "错误"。题干自然、无应试感。`;
+}
+
+// 润色已有题目：只改文字，不动考点、答案位置和结构。
+// 模型输出里 answer 一律用选项字母，后端按原答案下标回填，避免选项文本一改就判错题。
+function promptPolishQuestion(q, nodeName) {
+  const type = q.type === 'judge' ? '判断题' : q.type === 'order' ? '排序题' : '单选题';
+  const options = Array.isArray(q.options) ? q.options : [];
+  const shown = options.map((o, i) => `${String.fromCharCode(65 + i)}. ${o}`).join('\n');
+  const answerText = q.type === 'order'
+    ? JSON.stringify(parseOrderAnswer(q.answer))
+    : String(q.answer ?? '');
+  return `你是一位校对练习题的文字编辑。下面这道题来自「${nodeName || '某个知识点'}」的练习（${type}）。请保留它的考点、难度和正确答案，只把文字改得更自然，去掉机器腔。
+原题题干：
+${q.stem}
+原选项：
+${shown}
+原正确答案：${answerText}
+原解析：${q.explanation || '（无）'}
+
+${QUESTION_CRAFT_RULES}
+【改写规则】
+- 题干、每个选项、解析都要重新读一遍，把拗口、模板化、口号式的说法改成正常中文；不要只做同义词替换，也不要把原句原样抄回。
+- 不改变考点，不增加新信息，不改动正确答案的含义。选项的数量和顺序保持不变，第几个选项仍是什么含义就还在第几个。
+- 选项长度尽量拉齐，别让正确答案明显更长。干扰项保持是真实的常见错法。
+- 解析仍要讲清原来的依据，语气像人说话，两三句即可。
+${q.type === 'judge' ? '- 判断题选项固定为「正确」「错误」，原样保留。\n' : ''}${q.type === 'order' ? '- 排序题的选项是步骤，改写后仍是同一组步骤，只是说法更顺。\n' : ''}
+输出严格 JSON（不要 markdown）：
+{"stem":"改写后的题干","options":["选项A文字","选项B文字"],"answer":"${q.type === 'order' ? '["选项原文1","选项原文2"]' : 'A'}","explanation":"改写后的解析"}
+answer 的填写方式：单选题填正确项的字母（A/B/C/D）；判断题填 "正确" 或 "错误"；排序题填按顺序排列的选项原文数组。必须指回原题同一个正确答案。`;
 }
 
 function promptExplain(question, userAnswer, isCorrect) {
@@ -542,6 +590,7 @@ function promptMaterialQuestion(nodeName, level, difficulty, chunks, interests, 
   return `你是一位出题老师。请只根据资料，围绕知识点「${nodeName}」（认知层级 ${level}）出一道题${sceneOf(interests)}。
 难度要求：${difficultySpec(difficulty)}${framingLine(framing)}
 严格按该档位和本课题型出题，不同档位在推理步数与干扰项强度上要有明显差别；不要用比喻代替资料里的原理解释。
+${QUESTION_CRAFT_RULES}
 输出严格 JSON（不要 markdown）：
 {"type":"single","stem":"题干","options":["选项A","选项B","选项C","选项D"],"answer":"选项原文","explanation":"解析，必须引用资料编号如[2]，简洁","chunk_index":资料编号整数}
 type 只能 single 或 judge；judge 时 options 为 ["正确","错误"]，answer 为 "正确" 或 "错误"；answer 必须是某个选项原文；题干自然、无应试感；涉及争议主张必须写"根据文章"。
@@ -574,6 +623,7 @@ function promptMakeOrderQuestion(nodeName, level, difficulty, interests, chunks 
   return `你是一位出题老师。请围绕知识点「${nodeName}」（认知层级 ${level}）出一道排序题${interests ? `，尽量融入：${interests}` : ''}${src ? '，且只依据下面的资料片段' : ''}。
 难度要求：${difficultySpec(difficulty)}
 严格按该档位决定步骤数量、因果链长度与干扰强度：低档步骤少且顺序直白，高档步骤多、有分支或需要先判断再排序。
+${QUESTION_CRAFT_RULES}
 输出严格 JSON（不要 markdown）：
 {"type":"order","stem":"请把下列步骤按正确顺序排列","options":["乱序步骤C","乱序步骤A","乱序步骤B"],"answer":["正确步骤A","正确步骤B","正确步骤C"],"explanation":"解析，${src ? '必须引用资料编号如[2]，' : ''}简洁"}
 要求：3~6 个步骤；answer 是正确顺序的选项原文数组；options 与 answer 必须是同一组步骤但顺序打乱；每一步 5~80 字；不得有重复步骤；涉及争议主张必须写"根据文章"。
@@ -910,7 +960,7 @@ const routes = {};
 // 健康检查
 routes['GET /api/health'] = (req, res) => json(res, 200, {
   ok: true, model_configured: modelAvailable(), time: now(),
-  build: '2026-11-27.2', advice_version: 2,
+  build: '2026-12-01.1', advice_version: 2, polish_version: 1,
 });
 
 // 鉴权
@@ -1169,6 +1219,90 @@ routes['GET /api/questions/:id'] = (req, res, m) => {
     JOIN node n ON n.id = q.node_id WHERE q.id = ?`).get(intIn(m.id, 1, 2147483647, 0)));
   if (!q) return json(res, 404, { error: '题目不存在' });
   json(res, 200, { question: publicQuestion(q) });
+};
+
+// 题目清单：供批量润色脚本按领域/知识点枚举题目（含答案，仅登录用户可读）
+routes['GET /api/questions'] = (req, res) => {
+  if (!authed(req)) return json(res, 401, { error: '未登录' });
+  const sp = new URL(req.url, 'http://localhost').searchParams;
+  // 空参数不能直接喂给 intIn，它把 null 当成 0 再钳到下限，缺省条件会被误当成筛选
+  const qi = (key, min, max, def) => {
+    const raw = sp.get(key);
+    return raw === null || raw === '' ? def : intIn(raw, min, max, def);
+  };
+  const domainId = qi('domain_id', 1, 2147483647, 0);
+  const nodeId = qi('node_id', 1, 2147483647, 0);
+  const limit = qi('limit', 1, 500, 100);
+  const offset = qi('offset', 0, 2147483647, 0);
+  const where = [], args = [];
+  if (nodeId) { where.push('q.node_id = ?'); args.push(nodeId); }
+  if (domainId) { where.push('n.domain_id = ?'); args.push(domainId); }
+  const sql = `SELECT q.*, n.name AS node_name FROM question q JOIN node n ON n.id = q.node_id
+    ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY q.id LIMIT ? OFFSET ?`;
+  const items = db.prepare(sql).all(...args, limit, offset).map(normalizeQuestion);
+  json(res, 200, { items });
+};
+
+// 润色已有题目：只改题干/选项/解析文字，答案用下标回填，保证判题结果不变。
+// 题目可能已被作答或收藏，润色是原地覆盖；出错时不写库。
+routes['POST /api/questions/:id/polish'] = async (req, res, m) => {
+  if (!authed(req)) return json(res, 401, { error: '未登录' });
+  limitOrThrow(req, 'polish', 12, 60 * 1000);
+  const id = intIn(m.id, 1, 2147483647, 0);
+  const original = normalizeQuestion(db.prepare(`SELECT q.*, n.name AS node_name FROM question q
+    JOIN node n ON n.id = q.node_id WHERE q.id = ?`).get(id));
+  if (!original) return json(res, 404, { error: '题目不存在' });
+  if (!modelAvailable()) return json(res, 500, { error: '模型未配置：请先在设置页填写模型配置' });
+  const oldOptions = original.options;
+  const isOrder = original.type === 'order';
+  const oldIdx = isOrder
+    ? parseOrderAnswer(original.answer).map(a => oldOptions.indexOf(a))
+    : [answerIndex(original.answer, oldOptions, true)];
+  // 库里若已有无法定位答案的脏数据，润色无法保证判题不变，直接拒绝
+  if (oldIdx.length < 1 || oldIdx.some(i => i < 0)) return json(res, 409, { error: '原题答案无法定位，已跳过润色' });
+  await withNodeLock(original.node_id, async () => {
+    try {
+      const prompt = promptPolishQuestion(original, original.node_name);
+      const content = await llmChat([{ role: 'user', content: prompt }], { json: true, temperature: 0.5 });
+      const r = JSON.parse(content);
+      if (!r || typeof r !== 'object' || typeof r.stem !== 'string' || !r.stem.trim()) throw new Error('invalid stem');
+      if (!Array.isArray(r.options)) throw new Error('invalid options');
+      const options = r.options.filter(o => typeof o === 'string' && o.trim())
+        .map(o => o.trim().slice(0, 300)).slice(0, 6);
+      // 选项数量必须一致，顺序含义不能变，否则下标回填会把正确答案挪到别的选项上
+      if (options.length !== oldOptions.length) throw new Error('option count changed');
+      if (new Set(options).size !== options.length) throw new Error('duplicate options');
+      let answer;
+      if (isOrder) {
+        const steps = parseOrderAnswer(r.answer);
+        const idx = steps.map(s => options.indexOf(s));
+        if (steps.length !== oldIdx.length || idx.some(i => i < 0)) throw new Error('invalid order answer');
+        if (idx.join(',') !== oldIdx.join(',')) throw new Error('answer order changed');
+        answer = JSON.stringify(steps);
+      } else if (original.type === 'judge') {
+        answer = ['正确', '错误', 'A', 'B'].includes(String(r.answer || '').trim()) ? String(r.answer).trim() : original.answer;
+        const newPos = answerIndex(answer, ['正确', '错误'], true);
+        if (newPos !== oldIdx[0]) throw new Error('judge answer changed');
+        options.splice(0, options.length, '正确', '错误');
+        answer = newPos === 0 ? '正确' : '错误';
+      } else {
+        const pos = answerIndex(r.answer, options, true);
+        if (pos !== oldIdx[0]) throw new Error('answer position changed');
+        answer = options[pos]; // 存选项原文，避免选项文本变化后字母与新选项对不上
+      }
+      const explanation = typeof r.explanation === 'string' && r.explanation.trim()
+        ? r.explanation.trim().slice(0, 4000) : original.explanation;
+      const updated = transaction(() => {
+        db.prepare(`UPDATE question SET stem = ?, options = ?, answer = ?, explanation = ?, prompt_ver = ? WHERE id = ?`)
+          .run(r.stem.trim().slice(0, 1000), JSON.stringify(options), answer, explanation, `${original.prompt_ver || 'v1'}-polish`, id);
+        return db.prepare(`SELECT * FROM question WHERE id = ?`).get(id);
+      });
+      return json(res, 200, { question: publicQuestion(updated), polished: true });
+    } catch (e) {
+      if (e instanceof HttpError) throw e;
+      return json(res, 502, { error: '润色失败：模型输出不可用，请重试' });
+    }
+  });
 };
 
 // 出题（默认落库缓存复用；force_new 时跳过已见过的题，保证「下一题」是新题）

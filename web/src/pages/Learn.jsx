@@ -21,6 +21,7 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
   const [domain, setDomain] = useState(null);
   const [nodes, setNodes] = useState([]);
   const [question, setQuestion] = useState(null);
+  const [polishing, setPolishing] = useState(false);
   const [phase, setPhase] = useState('idle'); // idle | asking | ready | judging | done
   const [selected, setSelected] = useState(null);
   const [orderDraft, setOrderDraft] = useState([]); // 排序题：用户点选出的顺序
@@ -210,6 +211,20 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
     }
   };
 
+  // 润色当前题：只在未作答时提供，避免批改后文字变化让对错标记错位
+  const polishCurrent = async () => {
+    if (!question?.id || polishing) return;
+    setPolishing(true);
+    try {
+      const data = await api(`/api/questions/${question.id}/polish`, { method: 'POST', body: '{}' });
+      setQuestion(data.question);
+      setSelected(null); setOrderDraft([]); setChat([]);
+      toast('题目文字已润色，考点和答案不变', 'ok');
+    } catch (e) {
+      toast(e.message || '润色失败', 'err');
+    } finally { setPolishing(false); }
+  };
+
   const submitAnswer = async () => {
     if (!question || phase !== 'ready') return;
     const isOrder = question.type === 'order';
@@ -395,6 +410,12 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
             )}
             <Highlightable text={question.stem} highlights={hlFor('stem', question.stem)} meta={hlMeta('stem')} onAdded={onHlAdded}
               className="hl-stem" style={{ fontSize: '1.1em', lineHeight: 1.6, marginBottom: 14 }} />
+            {phase === 'ready' && (
+              <button className="btn ghost sm" disabled={polishing} onClick={polishCurrent}
+                style={{ marginBottom: 12 }} title="只改文字，考点和正确答案不变">
+                {polishing ? '正在润色…' : '✍️ 润色这道题的文字'}
+              </button>
+            )}
 
             {/* 作答区 */}
             {phase === 'ready' && question.type === 'order' && (
