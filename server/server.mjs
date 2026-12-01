@@ -896,6 +896,30 @@ function updateMasteryEvidence(nodeId, isCorrect, difficulty, createdAt) {
   return { mastery: Math.round(mastery * 100) / 100, level, label: MASTERY_LABEL[level], streak, correct_count: correctCount, days: days.length, difficulties: diffs.length };
 }
 
+// 证据表是后加的，老库里已有作答但没有证据记录。启动时按时间顺序重放一次，
+// 否则用户会看到掌握度归零。条件本身幂等：迁移后 evidence 存在，下次不再重放。
+function migrateMasteryFromHistory() {
+  const nodes = db.prepare(`SELECT DISTINCT a.node_id FROM attempt a
+    LEFT JOIN mastery_evidence me ON me.node_id = a.node_id
+    WHERE me.node_id IS NULL AND a.node_id IS NOT NULL`).all();
+  if (!nodes.length) return 0;
+  const rows = db.prepare(`SELECT a.is_correct, a.created_at, q.difficulty
+    FROM attempt a LEFT JOIN question q ON q.id = a.question_id
+    WHERE a.node_id = ? ORDER BY a.created_at ASC, a.id ASC`);
+  let migrated = 0;
+  transaction(() => {
+    for (const { node_id } of nodes) {
+      let lastMastery = 0;
+      for (const r of rows.all(node_id)) {
+        lastMastery = updateMasteryEvidence(node_id, r.is_correct === 1, r.difficulty || 1, r.created_at).mastery;
+      }
+      db.prepare('UPDATE node SET mastery = ? WHERE id = ?').run(lastMastery, node_id);
+      migrated++;
+    }
+  });
+  return migrated;
+}
+
 // ---------- 鉴权（单用户） ----------
 // 原则：不阻塞事件循环；比较凭据不泄露时间差；错误不区分账号状态。
 const scryptAsync = promisify(crypto.scrypt);
@@ -2818,6 +2842,13 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
+  // 老库历史作答补建掌握度证据，只跑一次（迁移后 evidence 存在）
+  try {
+    const migrated = migrateMasteryFromHistory();
+    if (migrated) console.log(`[qingwen] 已从历史作答重建 ${migrated} 个知识点的掌握度证据`);
+  } catch (e) {
+    console.error('[qingwen] 掌握度历史迁移失败，不影响服务启动', e.message);
+  }
   console.log(`[qingwen] 服务已启动 http://0.0.0.0:${PORT}`);
   console.log(`[qingwen] 数据库 ${DB_PATH}`);
   console.log(`[qingwen] 前端目录 ${WEB_DIR}`);
