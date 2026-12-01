@@ -19,6 +19,7 @@ const BRIDGE_LABEL = {
 export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
   const isReview = mode === 'review'; // 从今日复习队列进来：下一题走复习清单
   const [domain, setDomain] = useState(null);
+  const [challenge, setChallenge] = useState(null);
   const [nodes, setNodes] = useState([]);
   const [question, setQuestion] = useState(null);
   const [phase, setPhase] = useState('idle'); // idle | asking | ready | judging | done
@@ -71,6 +72,7 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
       const data = await api(`/api/domains/${domainId}`);
       const active = data.nodes.filter(n => n.status === 'active');
       setDomain(data.domain);
+      setChallenge(data.challenge || null);
       setNodes(active);
       loadCandidates(0); // 题目上的关联知识点名称直接用这份清单，不必等打开面板
 
@@ -214,6 +216,25 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
     }
   };
 
+  const startChallenge = async () => {
+    if (!challenge?.unlocked) return;
+    setPhase('asking');
+    try {
+      const data = await api('/api/challenge/question', {
+        method: 'POST', body: JSON.stringify({ domain_id: Number(domainId), seq: challenge.ready_count }),
+      });
+      setQuestion(data.question);
+      setTheory(null); setTheoryOpen(false);
+      setSelected(null); setOrderDraft([]); setResult(null); setChat([]);
+      askStartRef.current = Date.now();
+      setPhase('ready');
+      toast(`综合挑战 · ${data.primary.name} × ${data.related.name}`, 'ok');
+    } catch (e) {
+      toast(e.message || '综合题生成失败', 'err');
+      setPhase('idle');
+    }
+  };
+
   const loadTheory = async () => {
     if (!question?.node_id || theory) return;
     try {
@@ -346,6 +367,11 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
             <button className="btn ghost sm" onClick={() => navigate('/')}>← 领域</button>
             <strong>{domain.name}</strong>
           </div>
+          <button className={`btn sm ${challenge?.unlocked ? 'primary' : 'ghost'}`}
+            disabled={!challenge?.unlocked} onClick={startChallenge}
+            title={challenge?.unlocked ? '从已熟悉的知识点出跨章综合题' : challenge?.reason || '综合挑战未解锁'}>
+            {challenge?.unlocked ? '🏆 综合挑战' : `🔒 综合挑战 ${challenge?.ready_count || 0}/${challenge?.need_nodes || 3}`}
+          </button>
           <button className="btn ghost sm" disabled={!nodes.length} title="让两个领域的知识互相充当情境与工具"
             onClick={openCross}>🔗 跨领域</button>
           <button className="btn ghost sm" onClick={() => navigate(`/map/${domainId}`)}>知识地图</button>

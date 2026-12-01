@@ -159,6 +159,19 @@ CREATE TABLE IF NOT EXISTS theory_card (
   source_chunk_ids TEXT DEFAULT '[]',
   created_at TEXT
 );
+-- 掌握度证据：一次作答即累计，跨天数和跨难度档是升级硬条件。
+-- mastery 连续值仍写在 node 表供现有界面显示，这张表保存判定依据和等级。
+CREATE TABLE IF NOT EXISTS mastery_evidence (
+  node_id INT PRIMARY KEY,
+  correct_count INT DEFAULT 0,
+  wrong_count INT DEFAULT 0,
+  correct_days TEXT DEFAULT '[]',
+  correct_difficulties TEXT DEFAULT '[]',
+  recent_results TEXT DEFAULT '[]',
+  streak INT DEFAULT 0,
+  level TEXT DEFAULT 'new',
+  updated_at TEXT
+);
 `);
 
 // 旧库平滑升级：新增列不能影响已有数据
@@ -818,6 +831,71 @@ function publicQuestion(q) {
   return rest;
 }
 
+// 掌握度判定：答对一次就涨的旧规则会把"当天连蒙对几次"当成掌握。
+// 升级需要同时满足四个条件：累计正确次数、跨不同日期、跨不同难度档、近期正确率。
+// 掉级用近三次作答判断，答错会断连击并拉低近期正确率。
+const MASTERY_LEVELS = ['new', 'learning', 'familiar', 'mastered'];
+const MASTERY_LABEL = { new: '未开始', learning: '了解中', familiar: '熟悉', mastered: '已掌握' };
+// 综合挑战解锁：领域内至少三个知识点到 familiar 及以上，且覆盖两个不同章节。
+// 用"多个点都熟"代替"全部学完"，避免把完成感绑死在不可定义的"学完"上。
+const CHALLENGE_MIN_NODES = 3;
+const CHALLENGE_MIN_CHAPTERS = 2;
+function challengeStatus(domainId) {
+  const rows = db.prepare(`SELECT n.id, n.parent_id, COALESCE(me.level, 'new') AS level
+    FROM node n LEFT JOIN mastery_evidence me ON me.node_id = n.id
+    WHERE n.domain_id = ? AND n.status = 'active' AND n.parent_id IS NOT NULL`).all(domainId);
+  const ready = rows.filter(r => MASTERY_LEVELS.indexOf(r.level) >= MASTERY_LEVELS.indexOf('familiar'));
+  const chapters = new Set(ready.map(r => r.parent_id));
+  const unlocked = ready.length >= CHALLENGE_MIN_NODES && chapters.size >= CHALLENGE_MIN_CHAPTERS;
+  const reasons = [];
+  if (ready.length < CHALLENGE_MIN_NODES) reasons.push(`还需 ${CHALLENGE_MIN_NODES - ready.length} 个知识点达到熟悉`);
+  if (chapters.size < CHALLENGE_MIN_CHAPTERS) reasons.push('熟悉的知识要覆盖至少两个章节');
+  return { unlocked, ready_count: ready.length, ready_nodes: ready.map(r => r.id),
+    chapters: chapters.size, need_nodes: CHALLENGE_MIN_NODES, need_chapters: CHALLENGE_MIN_CHAPTERS,
+    reason: unlocked ? '可以开始综合挑战' : reasons.join('，') };
+}
+function updateMasteryEvidence(nodeId, isCorrect, difficulty, createdAt) {
+  const prev = db.prepare('SELECT * FROM mastery_evidence WHERE node_id = ?').get(nodeId) || {
+    correct_count: 0, wrong_count: 0, correct_days: '[]', correct_difficulties: '[]', recent_results: '[]', streak: 0,
+  };
+  let days = [], diffs = [], recent = [];
+  try { days = JSON.parse(prev.correct_days || '[]'); } catch { days = []; }
+  try { diffs = JSON.parse(prev.correct_difficulties || '[]'); } catch { diffs = []; }
+  try { recent = JSON.parse(prev.recent_results || '[]'); } catch { recent = []; }
+  const day = String(createdAt || now()).slice(0, 10);
+  const d = intIn(difficulty, 1, 5, 1);
+  const correctCount = prev.correct_count + (isCorrect ? 1 : 0);
+  const wrongCount = prev.wrong_count + (isCorrect ? 0 : 1);
+  const streak = isCorrect ? prev.streak + 1 : 0;
+  if (isCorrect) {
+    if (!days.includes(day)) days.push(day);
+    if (!diffs.includes(d)) diffs.push(d);
+  }
+  // 近期正确率只看最近 5 次，避免早期蒙对的记录把后来的连续答错稀释掉
+  recent.push(isCorrect ? 1 : 0);
+  if (recent.length > 5) recent = recent.slice(-5);
+  const recentRate = recent.reduce((a, b) => a + b, 0) / recent.length;
+  let level = 'new';
+  if (correctCount + wrongCount > 0) {
+    level = 'learning';
+    const enough = correctCount >= 3 && days.length >= 2 && diffs.length >= 2 && streak >= 2 && recentRate >= 0.7;
+    const strong = correctCount >= 5 && days.length >= 3 && diffs.length >= 2 && streak >= 3 && recentRate >= 0.8;
+    if (strong) level = 'mastered';
+    else if (enough) level = 'familiar';
+  }
+  db.prepare(`INSERT INTO mastery_evidence (node_id, correct_count, wrong_count, correct_days, correct_difficulties, recent_results, streak, level, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(node_id) DO UPDATE SET correct_count = excluded.correct_count, wrong_count = excluded.wrong_count,
+      correct_days = excluded.correct_days, correct_difficulties = excluded.correct_difficulties,
+      recent_results = excluded.recent_results, streak = excluded.streak, level = excluded.level, updated_at = excluded.updated_at`)
+    .run(nodeId, correctCount, wrongCount, JSON.stringify(days), JSON.stringify(diffs), JSON.stringify(recent), streak, level, now());
+  // 连续值映射到区间，保持对外兼容；等级决定下限，近期正确率在区间内微调
+  const floor = { new: 0, learning: 0.18, familiar: 0.55, mastered: 0.82 }[level];
+  const ceiling = { new: 0.17, learning: 0.54, familiar: 0.81, mastered: 1 }[level];
+  const mastery = Math.min(ceiling, floor + (ceiling - floor) * recentRate);
+  return { mastery: Math.round(mastery * 100) / 100, level, label: MASTERY_LABEL[level], streak, correct_count: correctCount, days: days.length, difficulties: diffs.length };
+}
+
 // ---------- 鉴权（单用户） ----------
 // 原则：不阻塞事件循环；比较凭据不泄露时间差；错误不区分账号状态。
 const scryptAsync = promisify(crypto.scrypt);
@@ -1046,7 +1124,8 @@ const routes = {};
 // 健康检查
 routes['GET /api/health'] = (req, res) => json(res, 200, {
   ok: true, model_configured: modelAvailable(), time: now(),
-  build: '2026-12-01.2', advice_version: 2, polish_version: 2,
+  build: '2026-12-01.4', advice_version: 2, polish_version: 2,
+  theory_version: 1, mastery_version: 1, interleave_version: 1, challenge_version: 1,
 });
 
 // 鉴权
@@ -1174,7 +1253,7 @@ routes['GET /api/domains/:id'] = (req, res, m) => {
   if (!d) return json(res, 404, { error: '领域不存在' });
   const nodes = db.prepare('SELECT * FROM node WHERE domain_id = ? ORDER BY parent_id NULLS FIRST, id').all(id);
   const progress = db.prepare('SELECT node_id, question_id, difficulty, answered, updated_at FROM progress WHERE domain_id = ?').get(id) || null;
-  json(res, 200, { domain: d, nodes, progress });
+  json(res, 200, { domain: d, nodes, progress, challenge: challengeStatus(id) });
 };
 
 // 拆知识清单（M1 核心，构建过程由前端逐段渲染）
@@ -1415,6 +1494,93 @@ routes['POST /api/questions/:id/polish'] = async (req, res, m) => {
   });
 };
 
+// 掌握度档案：证据明细 + 等级 + 解锁进度，供报告页与后续综合挑战读取
+routes['GET /api/mastery'] = (req, res) => {
+  if (!authed(req)) return json(res, 401, { error: '未登录' });
+  const sp = new URL(req.url, 'http://localhost').searchParams;
+  const domainId = intIn(sp.get('domain_id'), 1, 2147483647, 0);
+  const where = domainId ? 'WHERE n.domain_id = ?' : '';
+  const args = domainId ? [domainId] : [];
+  const rows = db.prepare(`SELECT n.id, n.name, n.domain_id, n.mastery, n.parent_id, d.name AS domain_name,
+      COALESCE(me.correct_count, 0) AS correct_count, COALESCE(me.wrong_count, 0) AS wrong_count,
+      COALESCE(me.correct_days, '[]') AS correct_days, COALESCE(me.correct_difficulties, '[]') AS correct_difficulties,
+      COALESCE(me.streak, 0) AS streak, COALESCE(me.level, 'new') AS level
+    FROM node n JOIN domain d ON d.id = n.domain_id
+    LEFT JOIN mastery_evidence me ON me.node_id = n.id
+    ${where} ORDER BY n.domain_id, n.id`).all(...args);
+  const items = rows.map(r => ({
+    ...r,
+    label: MASTERY_LABEL[r.level] || '未开始',
+    days: JSON.parse(r.correct_days || '[]').length,
+    difficulties: JSON.parse(r.correct_difficulties || '[]').length,
+  }));
+  const summary = {};
+  for (const it of items) summary[it.level] = (summary[it.level] || 0) + 1;
+  json(res, 200, { items, summary, levels: MASTERY_LEVELS });
+};
+
+// 综合挑战：从已熟悉的知识点里出跨章桥接题。不另建题型，复用跨领域桥接与自动润色。
+// 解锁门槛由 challengeStatus 判定，未解锁时直接拒绝。
+routes['POST /api/challenge/question'] = async (req, res) => {
+  if (!authed(req)) return json(res, 401, { error: '未登录' });
+  limitOrThrow(req, 'challenge', 12, 60 * 1000);
+  const b = await readBody(req);
+  const domainId = intIn(b.domain_id, 1, 2147483647, 0);
+  if (!domainId) return json(res, 400, { error: '缺少 domain_id' });
+  const status = challengeStatus(domainId);
+  if (!status.unlocked) return json(res, 403, { error: `综合挑战未解锁：${status.reason}` });
+  if (!modelAvailable()) return json(res, 500, { error: '模型未配置：请先在设置页填写模型配置' });
+  // 主节点从熟悉列表里轮换，关联节点必须来自不同章节
+  const seq = Math.max(0, intIn(b.seq, 0, 2147483647, 0));
+  const mainId = status.ready_nodes[seq % status.ready_nodes.length];
+  const main = db.prepare('SELECT * FROM node WHERE id = ?').get(mainId);
+  const related = db.prepare(`SELECT n.id, n.name, n.cognitive_level, d.name AS domain_name FROM node n
+    JOIN domain d ON d.id = n.domain_id
+    WHERE n.domain_id = ? AND n.status = 'active' AND n.parent_id IS NOT NULL
+      AND n.parent_id IS NOT ? AND n.id <> ? ORDER BY n.id`).all(domainId, main.parent_id, main.id);
+  if (!related.length) return json(res, 409, { error: '没有可用的跨章知识点' });
+  const other = related[seq % related.length];
+  const difficulty = Math.max(2, Math.min(5, intIn(b.difficulty, 2, 5, 3)));
+  const framing = framingFor(difficulty, seq);
+  const bridgeType = bridgeTypeOf('auto', difficulty, seq);
+  const interests = getSetting('interests') || '';
+  const prompt = promptBridgeQuestion({ name: main.name }, [other], main.cognitive_level,
+    difficulty, interests, bridgeType, [], framing);
+  let inserted;
+  try {
+    const content = await llmChat([{ role: 'user', content: prompt }], { json: true });
+    const q = JSON.parse(content);
+    if (!q || typeof q.stem !== 'string' || !q.stem.trim()) throw new Error('invalid question');
+    const bridge = typeof q.bridge === 'string' ? q.bridge.trim().slice(0, 300) : '';
+    if (bridge.length < 4) throw new Error('missing bridge');
+    const body = `${q.stem}\n${typeof q.explanation === 'string' ? q.explanation : ''}\n${bridge}`;
+    if (!mentionsNode(body, other.name)) throw new Error('bridge not grounded');
+    const type = q.type === 'judge' ? 'judge' : 'single';
+    const options = type === 'judge' ? ['正确', '错误']
+      : (Array.isArray(q.options) ? q.options : []).filter(o => typeof o === 'string' && o.trim())
+        .map(o => o.trim().slice(0, 300)).slice(0, 6);
+    const answer = typeof q.answer === 'string' ? q.answer.trim().slice(0, 300) : '';
+    if (options.length < 2 || answerIndex(answer, options, true) < 0) throw new Error('invalid answer');
+    const normalized = { type, stem: q.stem, options, answer, explanation: q.explanation || '', bridge };
+    const polished = await autoPolish(normalized, main.name, [other]);
+    inserted = transaction(() => {
+      const r = db.prepare(`INSERT INTO question (node_id, type, difficulty, stem, options, answer, explanation,
+        model, prompt_ver, created_at, related_node_ids, bridge_type, bridge)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(main.id, type, difficulty,
+          polished.stem.slice(0, 1000), JSON.stringify(polished.options), polished.answer,
+          String(polished.explanation || '').slice(0, 4000), llmConfig().chat_model, `${PROMPT_VER}-challenge`,
+          now(), JSON.stringify([other.id]), bridgeType, bridge);
+      return db.prepare('SELECT * FROM question WHERE id = ?').get(r.lastInsertRowid);
+    });
+  } catch (e) {
+    if (e instanceof HttpError) throw e;
+    return json(res, 502, { error: '综合题生成失败：题目没有形成真正的跨章桥接，请重试' });
+  }
+  json(res, 200, { question: publicQuestion(inserted), challenge: true,
+    primary: { id: main.id, name: main.name }, related: { id: other.id, name: other.name },
+    bridge_type: bridgeType });
+};
+
 // 出题（默认落库缓存复用；force_new 时跳过已见过的题，保证「下一题」是新题）
 // 自适应难度建议：优先看这个知识点最近的真实作答；本知识点样本不足 3 题时，按同领域累计作答定档。
 // 否则主流程「出下一题」切到新知识点后，计数会从 1 重新开始，始终达不到升档所需题数。
@@ -1494,8 +1660,27 @@ routes['POST /api/questions'] = async (req, res) => {
   const regenerate = b.regenerate === true || b.regenerate === 'true';
   // 跨领域：关联节点只进入题干与解析；掌握度、错题、复习只记主节点，保证可归因
   const rawRelated = Array.isArray(b.related_node_ids) ? b.related_node_ids : [];
-  const relatedIds = [...new Set(rawRelated.map(v => intIn(v, 1, 2147483647, 0)).filter(id => id > 0 && id !== node.id))]
+  let relatedIds = [...new Set(rawRelated.map(v => intIn(v, 1, 2147483647, 0)).filter(id => id > 0 && id !== node.id))]
     .slice(0, 3).sort((x, y) => x - y);
+  const wantOrder = b.type === 'order';
+  // 题型/桥接轮换种子：同节点同档已出题数（不落库，读现有题库即可）
+  const framingCount = db.prepare('SELECT COUNT(*) AS n FROM question WHERE node_id = ? AND difficulty = ?').get(node.id, difficulty).n;
+  // 自动穿插：七三配比混入其他章节的知识点，复用桥接机制练「该用哪个方法」的辨析。
+  // 用出题数做确定性种子，避免随机导致同一知识点反复抽到同一道；显式指定关联节点时完全尊重用户。
+  const interleave = b.interleave !== false && b.interleave !== 'false';
+  if (interleave && !relatedIds.length && !wantOrder) {
+    const total = db.prepare('SELECT COUNT(*) AS n FROM question WHERE node_id = ?').get(node.id).n;
+    if (total % 10 < 3) {
+      const candidates = db.prepare(`SELECT n.id FROM node n
+        WHERE n.domain_id = ? AND n.status = 'active' AND n.parent_id IS NOT NULL
+          AND (n.parent_id IS NOT ? OR ? IS NULL) AND n.id <> ?
+        ORDER BY n.id`).all(node.domain_id, node.parent_id, node.parent_id, node.id);
+      if (candidates.length) {
+        const picked = candidates[total % candidates.length];
+        relatedIds = [picked.id].sort((x, y) => x - y);
+      }
+    }
+  }
   let relatedNodes = [];
   if (relatedIds.length) {
     const ph = relatedIds.map(() => '?').join(',');
@@ -1507,17 +1692,14 @@ routes['POST /api/questions'] = async (req, res) => {
   } else if (rawRelated.length) {
     return json(res, 400, { error: '关联知识点不可用（不能与主知识点相同）' });
   }
-  // 题型/桥接轮换种子：同节点同档已出题数（不落库，读现有题库即可）
-  const framingCount = db.prepare('SELECT COUNT(*) AS n FROM question WHERE node_id = ? AND difficulty = ?').get(node.id, difficulty).n;
   const framing = framingFor(difficulty, framingCount);
   const bridgeType = relatedNodes.length ? bridgeTypeOf(b.bridge_type, difficulty, framingCount) : '';
-  if (b.type === 'order' && relatedNodes.length) return json(res, 400, { error: '排序题暂不支持跨领域组题' });
+  if (wantOrder && relatedNodes.length) return json(res, 400, { error: '排序题暂不支持跨领域组题' });
   const relKey = JSON.stringify(relatedIds);
   limitOrThrow(req, forceNew || regenerate ? 'question-new' : 'question', forceNew || regenerate ? 12 : 40, 60 * 1000);
   const excludeIds = (Array.isArray(b.exclude_ids) ? b.exclude_ids : [])
     .map(Number).filter(n => Number.isInteger(n) && n > 0).slice(0, 20);
   await withNodeLock(node.id, async () => {
-    const wantOrder = b.type === 'order';
     // 普通出题沿用缓存；「下一题」优先复用库中还没见过的题，避免重复调用模型
     // 排序题、跨领域组合各自隔离缓存，避免点了「跨领域」却拿到普通题
     const cached = db.prepare(`SELECT * FROM question WHERE node_id = ? AND difficulty = ?
@@ -1676,9 +1858,9 @@ routes['POST /api/attempts'] = async (req, res) => {
       db.prepare("UPDATE mistake SET status = 'resolved', resolved_at = ? WHERE node_id = ? AND question_id = ? AND status = 'active'").run(now(), q.node_id, q.id);
     }
 
-    const node = db.prepare('SELECT mastery, domain_id FROM node WHERE id = ?').get(q.node_id);
-    const speedBonus = isCorrect && durationMs > 0 && durationMs < 15000 ? 0.15 : 0;
-    const m = Math.max(0, Math.min(1, (node?.mastery || 0) + (isCorrect ? 0.2 + speedBonus : -0.25)));
+    const node = db.prepare('SELECT domain_id FROM node WHERE id = ?').get(q.node_id);
+    const masteryState = updateMasteryEvidence(q.node_id, Boolean(isCorrect), q.difficulty, now());
+    const m = masteryState.mastery;
     db.prepare('UPDATE node SET mastery = ? WHERE id = ?').run(m, q.node_id);
 
     // 间隔复习调度（简化 SRS：答对延长间隔，答错明天再练）
@@ -1698,7 +1880,7 @@ routes['POST /api/attempts'] = async (req, res) => {
       const avg = db.prepare('SELECT AVG(mastery) AS m FROM node WHERE domain_id = ?').get(node.domain_id);
       db.prepare('UPDATE domain SET overall_mastery = ? WHERE id = ?').run(avg?.m || 0, node.domain_id);
     }
-    return { mastery: m, attemptId: attempt.lastInsertRowid };
+    return { mastery: m, masteryState, attemptId: attempt.lastInsertRowid };
   });
 
   // 只有在提交作答后，才告诉前端正确选项在哪
@@ -1708,6 +1890,7 @@ routes['POST /api/attempts'] = async (req, res) => {
     correct_index: correctIndex,
     ...(isOrder ? { correct_order: parseOrderAnswer(q.answer), first_wrong: orderInfo.firstWrong } : {}),
     explanation, followups, mastery: state.mastery,
+    mastery_level: state.masteryState.level, mastery_label: state.masteryState.label,
     ...(theory ? { theory_excerpt: theory, theory_node_id: q.node_id } : {}),
   });
 };
