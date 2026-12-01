@@ -75,7 +75,7 @@ async function run() {
       await wait(100);
     }
     const health = await call('/api/health');
-    assert(health.polish_version === 1, '健康接口带润色版本');
+    assert(health.polish_version === 2, '健康接口带润色版本');
     token = (await post('/api/auth/setup', { password: 'test1234' })).token;
     await post('/api/settings', {
       llm_base_url: `http://127.0.0.1:${mockPort}/v1`,

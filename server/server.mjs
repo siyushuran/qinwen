@@ -149,6 +149,16 @@ CREATE TABLE IF NOT EXISTS memory_card (
   source_chunk_ids TEXT DEFAULT '[]',
   created_at TEXT
 );
+-- 理论卡：每个知识点一份稳定说明。有资料时只依据资料，没资料时标明为通用解释。
+-- 答错时按题干召回相关段落回填，让「错哪补哪」有稳定文本可依。
+CREATE TABLE IF NOT EXISTS theory_card (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  node_id INT NOT NULL UNIQUE,
+  content TEXT NOT NULL,
+  source TEXT DEFAULT 'generated',
+  source_chunk_ids TEXT DEFAULT '[]',
+  created_at TEXT
+);
 `);
 
 // 旧库平滑升级：新增列不能影响已有数据
@@ -520,12 +530,13 @@ async function autoPolish(q, nodeName, relatedNodes = []) {
   }
 }
 
-function promptExplain(question, userAnswer, isCorrect) {
+function promptExplain(question, userAnswer, isCorrect, theory = '') {
+  const theoryLine = theory ? `\n理论依据（来自该知识点的理论卡，讲解要据此展开，不要另编）：\n${theory}\n` : '';
   return `你是一位耐心的陪练老师。用户作答了下面这道题，判定结果：${isCorrect ? '答对' : '答错'}。
 题目：${question.stem}
 选项：${(question.options || []).join(' / ')}
  正确答案：${question.type === 'order' ? parseOrderAnswer(question.answer).join(' → ') : question.answer}
- 用户作答：${question.type === 'order' ? parseOrderAnswer(userAnswer).join(' → ') : userAnswer}
+ 用户作答：${question.type === 'order' ? parseOrderAnswer(userAnswer).join(' → ') : userAnswer}${theoryLine}
 请输出严格 JSON（不要 markdown）：
 {"judged":"对/错","explanation":"讲解：先点明对错，再讲清知识点本身，语气像朋友聊天，不要应试腔","followups":["建议的追问方向1","建议的追问方向2"]}`;
 }
@@ -634,6 +645,32 @@ ${outline}
 资料正文：
 ${src.slice(0, 20000)}`;
 }
+// 理论卡：一份能被回看的稳定说明。有资料时逐句都带编号，没资料时明确标为通用解释，
+// 避免把模型常识伪装成用户资料里的原文。
+function promptTheoryCard(nodeName, chunks) {
+  if (chunks.length) {
+    const src = chunks.map(c => `[${c.idx}] ${c.heading}\n${c.content.slice(0, 900)}`).join('\n\n');
+    return `你是一位学习教练。请只根据下面的资料片段，为知识点「${nodeName}」写一份理论卡。
+输出严格 JSON（不要 markdown）：
+{"content":"每句末尾带资料编号如[2]；先说这个概念是什么，再说它怎么起作用，最后说适用边界或常见误区；分 3~5 段，每段 2~4 句，总共不超过 600 字"}
+要求：
+- 只用资料里的信息，资料没写的不要补。涉及文章主张必须写「文章称」。
+- 每个事实后面跟它来自的片段编号，方便用户回到原文核对。
+- 用正常中文讲清楚，不写口号和空话，不套比喻。
+- 不要出现「综上所述」「值得注意的是」这类套话。
+
+资料片段：
+${src.slice(0, 12000)}`;
+  }
+  return `你是一位学习教练。请为知识点「${nodeName}」写一份理论卡。
+输出严格 JSON（不要 markdown）：
+{"content":"先说这个概念是什么，再说它怎么起作用，最后说适用边界或常见误区；分 3~5 段，每段 2~4 句，总共不超过 600 字"}
+要求：
+- 这是通用解释，没有用户资料可依据。不要伪装成来自某篇文章，不要编造出处、数据或实验结果。
+- 只讲这个知识点本身，不扩展到相邻概念。
+- 用正常中文讲清楚，不写口号和空话，不套比喻。`;
+}
+
 function promptMaterialQuestion(nodeName, level, difficulty, chunks, interests, framing = null) {
   const picked = chunks.slice(0, 6).map(c => `[${c.idx}] ${c.heading}\n${c.content.slice(0, 900)}`).join('\n\n');
   return `你是一位出题老师。请只根据资料，围绕知识点「${nodeName}」（认知层级 ${level}）出一道题${sceneOf(interests)}。
@@ -1201,6 +1238,58 @@ routes['GET /api/nodes/candidates'] = (req, res) => {
   json(res, 200, { nodes: filtered.slice(0, 200) });
 };
 
+// 理论卡：读时若未生成则按需生成并缓存；一个知识点只生成一次。
+// 有该领域的资料时只依据资料切块，没有资料时用通用解释，并在卡片上标明来源。
+routes['GET /api/nodes/:id/theory'] = async (req, res, m) => {
+  if (!authed(req)) return json(res, 401, { error: '未登录' });
+  limitOrThrow(req, 'theory', 20, 60 * 1000);
+  const nodeId = intIn(m.id, 1, 2147483647, 0);
+  const node = db.prepare('SELECT n.*, d.name AS domain_name FROM node n JOIN domain d ON d.id = n.domain_id WHERE n.id = ?').get(nodeId);
+  if (!node) return json(res, 404, { error: '知识点不存在' });
+  const existing = db.prepare('SELECT * FROM theory_card WHERE node_id = ?').get(nodeId);
+  if (existing) return json(res, 200, { card: existing, cached: true });
+  if (!modelAvailable()) return json(res, 500, { error: '模型未配置：请先在设置页填写模型配置' });
+  // 资料切块按知识点名召回，让孩子能回到原文核对
+  const chunks = db.prepare(`SELECT mc.* FROM material_chunk mc JOIN material mt ON mt.id = mc.material_id
+    WHERE mt.domain_id = ? ORDER BY mc.id`).all(node.domain_id);
+  const picked = retrieveChunks(chunks.map(c => ({ ...c, heading: c.heading || '' })), node.name, 6);
+  let content;
+  try {
+    const out = await llmChat([{ role: 'user', content: promptTheoryCard(node.name, picked) }], { json: true });
+    const parsed = JSON.parse(out);
+    if (!parsed || typeof parsed.content !== 'string' || !parsed.content.trim()) throw new Error('invalid theory card');
+    content = parsed.content.trim().slice(0, 4000);
+  } catch (e) {
+    if (e instanceof HttpError) throw e;
+    return json(res, 502, { error: '理论卡生成失败：模型输出不可用，请重试' });
+  }
+  const source = picked.length ? 'material' : 'generated';
+  const chunkIds = picked.map(c => c.id);
+  const card = transaction(() => {
+    db.prepare(`INSERT INTO theory_card (node_id, content, source, source_chunk_ids, created_at)
+      VALUES (?, ?, ?, ?, ?) ON CONFLICT(node_id) DO UPDATE SET content = excluded.content,
+      source = excluded.source, source_chunk_ids = excluded.source_chunk_ids, created_at = excluded.created_at`)
+      .run(nodeId, content, source, JSON.stringify(chunkIds), now());
+    return db.prepare('SELECT * FROM theory_card WHERE node_id = ?').get(nodeId);
+  });
+  json(res, 200, { card, cached: false });
+};
+
+// 答错时从理论卡里召回最相关的一段，作为「错哪补哪」的稳定文本依据
+function theoryExcerpt(question, nodeId, given, limit = 1) {
+  const card = db.prepare('SELECT content FROM theory_card WHERE node_id = ?').get(nodeId);
+  if (!card?.content) return null;
+  const paras = card.content.split(/\n\s*\n/).map(p => p.trim()).filter(Boolean);
+  if (!paras.length) return null;
+  // 知识点名几乎出现在每一段，留着它会压过真正的问题焦点
+  const nodeName = db.prepare('SELECT name FROM node WHERE id = ?').get(nodeId)?.name || '';
+  const answers = [given, question.answer].filter(Boolean).map(a =>
+    String(a).replaceAll(nodeName, '')).join(' ');
+  const focus = [String(question.stem || '').replaceAll(nodeName, ''), answers].filter(Boolean).join(' ');
+  const picked = retrieveChunks(paras.map((p, i) => ({ idx: i, heading: '', content: p })), focus, limit);
+  return picked.map(p => p.content).join('\n\n').slice(0, 1200);
+}
+
 // 节点维护
 routes['POST /api/nodes'] = async (req, res) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
@@ -1551,11 +1640,13 @@ routes['POST /api/attempts'] = async (req, res) => {
     : (answerIndex(answerGiven, q.options, false) === answerIndex(q.answer, q.options, true) ? 1 : 0);
   const errorTags = cleanTags(b.error_tags);
 
+  // 答错时取理论卡的相关段落，既喂给讲解模型，也直接返回给前端展示
+  const theory = isCorrect ? null : theoryExcerpt(q, q.node_id, answerGiven, 1);
   // 讲解先生成（含 await），写库阶段不留跨 await 的读-改-写窗口
   let explanation = '', followups = [];
   if (modelAvailable()) {
     try {
-      const content = await llmChat([{ role: 'user', content: promptExplain(q, answerGiven, isCorrect) }], { json: true });
+      const content = await llmChat([{ role: 'user', content: promptExplain(q, answerGiven, isCorrect, theory || '') }], { json: true });
       const parsed = JSON.parse(content);
       if (parsed && typeof parsed === 'object') {
         if (typeof parsed.explanation === 'string') explanation = parsed.explanation.slice(0, 4000);
@@ -1617,6 +1708,7 @@ routes['POST /api/attempts'] = async (req, res) => {
     correct_index: correctIndex,
     ...(isOrder ? { correct_order: parseOrderAnswer(q.answer), first_wrong: orderInfo.firstWrong } : {}),
     explanation, followups, mastery: state.mastery,
+    ...(theory ? { theory_excerpt: theory, theory_node_id: q.node_id } : {}),
   });
 };
 

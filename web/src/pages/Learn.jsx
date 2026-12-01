@@ -31,6 +31,8 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
   const [chat, setChat] = useState([]);
   const [chatInput, setChatInput] = useState('');
   const [streaming, setStreaming] = useState(false);
+  const [theory, setTheory] = useState(null); // 当前知识点的理论卡，按需加载
+  const [theoryOpen, setTheoryOpen] = useState(false);
   const [difficulty, setDifficulty] = useState(1);
   const [autoDifficulty, setAutoDifficulty] = useState(() => localStorage.getItem('qw_auto_difficulty') !== '0');
   const autoRef = useRef(autoDifficulty);
@@ -80,6 +82,7 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
           if (q && active.some(n => n.id === q.node_id) && (!focusNode || q.node_id === Number(focusNode))) {
             seenIdsRef.current = [q.id];
             setOrderDraft([]);
+            setTheory(null); setTheoryOpen(false);
             setQuestion(q);
             setDifficulty(q.difficulty || 1);
             askStartRef.current = Date.now();
@@ -200,6 +203,7 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
         }),
       });
       setQuestion(data.question);
+      setTheory(null); setTheoryOpen(false);
       if (data.question?.id && !seenIdsRef.current.includes(data.question.id)) {
         seenIdsRef.current = [...seenIdsRef.current, data.question.id];
       }
@@ -208,6 +212,14 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
       setPhase('idle');
       toast(e.message, 'err');
     }
+  };
+
+  const loadTheory = async () => {
+    if (!question?.node_id || theory) return;
+    try {
+      const data = await api(`/api/nodes/${question.node_id}/theory`);
+      setTheory(data.card);
+    } catch (e) { toast(e.message || '理论卡加载失败', 'err'); }
   };
 
   const submitAnswer = async () => {
@@ -393,6 +405,22 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
                 <span className="grow">主：{nodeNameOf(question.node_id)} × 关联：{question.related_node_ids.map(nodeNameOf).join('、')}</span>
               </div>
             )}
+            <div className="row" style={{ gap: 8, marginBottom: 10 }}>
+              <button className="btn ghost sm" onClick={() => { setTheoryOpen(!theoryOpen); if (!theory) loadTheory(); }}>
+                {theoryOpen ? '收起理论卡' : theory ? '看理论卡' : '先看理论'}
+              </button>
+              <span className="muted small" style={{ alignSelf: 'center' }}>想不起来再看，先试着答更记得住</span>
+            </div>
+            {theoryOpen && (
+              <div className="card tight mb12" style={{ background: 'var(--surface-2)' }}>
+                {theory ? (
+                  <>
+                    <p className="small muted mb8">理论卡 · {theory.source === 'material' ? '依据你的资料' : '通用解释'}</p>
+                    <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.7, fontSize: '.95em' }}>{theory.content}</div>
+                  </>
+                ) : <p className="small muted">正在准备这份说明<span className="dots"></span></p>}
+              </div>
+            )}
             <Highlightable text={question.stem} highlights={hlFor('stem', question.stem)} meta={hlMeta('stem')} onAdded={onHlAdded}
               className="hl-stem" style={{ fontSize: '1.1em', lineHeight: 1.6, marginBottom: 14 }} />
             {/* 作答区 */}
@@ -498,6 +526,18 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
                 {question.bridge && (
                   <div className="cross-ribbon mt12">
                     <span>🌉 桥接点</span><span className="grow">{question.bridge}</span>
+                  </div>
+                )}
+                {!result.is_correct && result.theory_excerpt && (
+                  <div className="card tight mt12" style={{ background: 'var(--surface-2)' }}>
+                    <div className="row between mb8" style={{ gap: 8 }}>
+                      <p className="small" style={{ fontWeight: 600 }}>回到理论卡，看这一处</p>
+                      <button className="btn ghost sm" onClick={async () => {
+                        setTheoryOpen(true);
+                        if (!theory) await loadTheory();
+                      }}>看完整理论卡</button>
+                    </div>
+                    <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.7, fontSize: '.94em' }}>{result.theory_excerpt}</div>
                   </div>
                 )}
                 {!result.is_correct && (
