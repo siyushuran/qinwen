@@ -60,6 +60,17 @@ async function run() {
     const m2 = await post('/api/challenge/question', { domain_id: -1 });
     assert(m2.status === 400, `M2 负数 domain_id 应 400，实际 ${m2.status}`);
 
+    // M2b：所有 ID 参数同一条规则——给了非法值就拒绝，不许钳到 1（历史复发 3 次）
+    const badQuery = await call('/api/questions?domain_id=-1');
+    assert(badQuery.status === 400, `M2b questions?domain_id=-1 应 400，实际 ${badQuery.status}`);
+    const badNode = await call('/api/nodes/candidates?exclude_id=-1');
+    assert(badNode.status === 400, `M2b candidates?exclude_id=-1 应 400，实际 ${badNode.status}`);
+    const badAttempt = await post('/api/attempts', { question_id: -1, answer: 'x' });
+    assert(badAttempt.status === 400, `M2b attempts question_id=-1 应 400，实际 ${badAttempt.status}`);
+    // 缺省仍然合法：不带筛选参数要能正常返回，不能被误判成 0 号实体
+    const noFilter = await call('/api/questions?limit=1');
+    assert(noFilter.status === 200, `M2b 省略 ID 参数应正常，实际 ${noFilter.status}`);
+
     // M3：理论卡并发只生成一次
     const before = theoryCalls;
     const [t1, t2] = await Promise.all([call(`/api/nodes/${main.id}/theory`), call(`/api/nodes/${main.id}/theory`)]);
@@ -121,7 +132,7 @@ async function run() {
     assert(orphanTheory === 0 && orphanMastery === 0, `M4 无孤儿数据，实际 theory=${orphanTheory} mastery=${orphanMastery}`);
     db4.close();
 
-    console.log('HARDENING OK: 11 项攻击场景全部加固通过');
+    console.log('HARDENING OK: 15 项攻击场景全部加固通过');
   } finally {
     child.kill('SIGTERM'); mock.close();
     await Promise.race([new Promise(r => child.once('exit', r)), wait(3000)]);

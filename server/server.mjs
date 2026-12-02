@@ -1126,6 +1126,18 @@ function positiveId(value) {
   if (!Number.isInteger(n) || n < 1 || n > 2147483647) fail(400, '参数必须是正整数');
   return n;
 }
+// ID 参数专用：缺省可回退，但一旦给了值就必须是正整数，绝不钳制。
+// 钳制会把 -1 变成 1、把缺失变成 1，反而绕过校验（这类问题已复发 3 次）。
+function idIn(value, fallback = null) {
+  if (value === undefined || value === null || value === '') return fallback;
+  return positiveId(value);
+}
+// 路由里的 :id 一定存在，非法就当 400，而不是回退成 0 再查库变成 404
+function idReq(value) {
+  if (value === undefined || value === null || value === '') fail(400, '缺少必需的 id 参数');
+  return positiveId(value);
+}
+// 量值参数（难度、条数、天数、时区、阶段等）才允许钳制：钳制不会指向错误的实体
 function intIn(value, min, max, fallback) {
   const n = Number(value);
   return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.trunc(n))) : fallback;
@@ -1290,7 +1302,7 @@ function importQuestionBank(items, opts = {}) {
           typeof raw.model === 'string' ? raw.model.slice(0, 80) : (opts.model || 'munger-kb'),
           typeof raw.prompt_ver === 'string' ? raw.prompt_ver.slice(0, 40) : (opts.prompt_ver || 'bank-v1'),
           now(), qKey, sourceUrl, sourceType || opts.source_type || 'munger-kb',
-          intIn(raw.material_id, 1, 2147483647, null), intIn(raw.chunk_id, 1, 2147483647, null));
+          idIn(raw.material_id), idIn(raw.chunk_id));
       existingQ.add(qKey);
       stats.questions_created++;
     }
@@ -1325,7 +1337,7 @@ const routes = {};
 // 健康检查
 routes['GET /api/health'] = (req, res) => json(res, 200, {
   ok: true, model_configured: modelAvailable(), time: now(),
-  build: '2026-12-02.4', advice_version: 2, polish_version: 2,
+  build: '2026-12-02.5', advice_version: 2, polish_version: 2,
   theory_version: 2, mastery_version: 2, interleave_version: 2, challenge_version: 2,
   home_version: 1, path_version: 1,
 });
@@ -1445,7 +1457,7 @@ routes['POST /api/domains'] = async (req, res) => {
 };
 routes['DELETE /api/domains/:id'] = (req, res, m) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
-  const id = intIn(m.id, 1, 2147483647, 0);
+  const id = idReq(m.id);
   transaction(() => {
     purgeNodes(id);
     db.prepare('DELETE FROM domain WHERE id = ?').run(id);
@@ -1466,7 +1478,7 @@ routes['GET /api/domains/:id'] = (req, res, m) => {
 routes['POST /api/domains/:id/build'] = async (req, res, m) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
   limitOrThrow(req, 'build', 5, 60 * 1000);
-  const domainId = intIn(m.id, 1, 2147483647, 0);
+  const domainId = idReq(m.id);
   const d = db.prepare('SELECT * FROM domain WHERE id = ?').get(domainId);
   if (!d) return json(res, 404, { error: '领域不存在' });
   const b = await readBody(req);
@@ -1513,7 +1525,7 @@ routes['POST /api/domains/:id/build'] = async (req, res, m) => {
 routes['GET /api/nodes/candidates'] = (req, res) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
   const params = new URL(req.url, 'http://localhost').searchParams;
-  const excludeId = intIn(params.get('exclude_id'), 1, 2147483647, 0);
+  const excludeId = idIn(params.get('exclude_id'));
   const kw = text(params.get('q'), 40).toLowerCase();
   const rows = db.prepare(`SELECT n.id, n.name, n.domain_id, n.parent_id, n.cognitive_level, n.mastery,
       d.name AS domain_name, p.name AS parent_name
@@ -1528,7 +1540,7 @@ routes['GET /api/nodes/candidates'] = (req, res) => {
 routes['GET /api/nodes/:id/theory'] = async (req, res, m) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
   limitOrThrow(req, 'theory', 20, 60 * 1000);
-  const nodeId = intIn(m.id, 1, 2147483647, 0);
+  const nodeId = idReq(m.id);
   const node = db.prepare('SELECT n.*, d.name AS domain_name FROM node n JOIN domain d ON d.id = n.domain_id WHERE n.id = ?').get(nodeId);
   if (!node) return json(res, 404, { error: '知识点不存在' });
   const existing = db.prepare('SELECT * FROM theory_card WHERE node_id = ?').get(nodeId);
@@ -1590,13 +1602,13 @@ function theoryExcerpt(question, nodeId, given, limit = 1) {
 routes['POST /api/nodes'] = async (req, res) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
   const b = await readBody(req);
-  const domainId = intIn(b.domain_id, 1, 2147483647, 0);
+  const domainId = idReq(b.domain_id);
   if (!db.prepare('SELECT 1 FROM domain WHERE id = ?').get(domainId)) fail(404, '领域不存在');
   const name = typeof b.name === 'string' ? b.name.trim().slice(0, 120) : '';
   if (!name) fail(400, '知识点名称不能为空');
   let parentId = null;
   if (b.parent_id !== null && b.parent_id !== undefined && b.parent_id !== '') {
-    parentId = intIn(b.parent_id, 1, 2147483647, 0);
+    parentId = idIn(b.parent_id);
     if (!db.prepare('SELECT 1 FROM node WHERE id = ? AND domain_id = ?').get(parentId, domainId)) fail(400, '父知识点不存在');
   }
   const r = db.prepare('INSERT INTO node (domain_id, parent_id, name, cognitive_level, created_at) VALUES (?, ?, ?, ?, ?)')
@@ -1605,7 +1617,7 @@ routes['POST /api/nodes'] = async (req, res) => {
 };
 routes['DELETE /api/nodes/:id'] = (req, res, m) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
-  const id = intIn(m.id, 1, 2147483647, 0);
+  const id = idReq(m.id);
   // 删除父节点时一并处理所有后代，避免孤儿节点与悬挂引用
   const ids = db.prepare(`WITH RECURSIVE sub(id) AS (
     SELECT ? UNION ALL SELECT n.id FROM node n JOIN sub ON n.parent_id = sub.id
@@ -1652,7 +1664,7 @@ routes['POST /api/bank/import'] = async (req, res) => {
 routes['GET /api/questions/:id'] = (req, res, m) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
   const q = normalizeQuestion(db.prepare(`SELECT q.*, n.domain_id FROM question q
-    JOIN node n ON n.id = q.node_id WHERE q.id = ?`).get(intIn(m.id, 1, 2147483647, 0)));
+    JOIN node n ON n.id = q.node_id WHERE q.id = ?`).get(idReq(m.id)));
   if (!q) return json(res, 404, { error: '题目不存在' });
   json(res, 200, { question: publicQuestion(q) });
 };
@@ -1661,13 +1673,13 @@ routes['GET /api/questions/:id'] = (req, res, m) => {
 routes['GET /api/questions'] = (req, res) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
   const sp = new URL(req.url, 'http://localhost').searchParams;
-  // 空参数不能直接喂给 intIn，它把 null 当成 0 再钳到下限，缺省条件会被误当成筛选
+  // ID 走 idIn（缺省为 0 表示不筛选，给了非法值直接 400）；limit/offset 是量值，允许回退
   const qi = (key, min, max, def) => {
     const raw = sp.get(key);
     return raw === null || raw === '' ? def : intIn(raw, min, max, def);
   };
-  const domainId = qi('domain_id', 1, 2147483647, 0);
-  const nodeId = qi('node_id', 1, 2147483647, 0);
+  const domainId = idIn(sp.get('domain_id'), 0);
+  const nodeId = idIn(sp.get('node_id'), 0);
   const limit = qi('limit', 1, 500, 100);
   const offset = qi('offset', 0, 2147483647, 0);
   const where = [], args = [];
@@ -1684,7 +1696,7 @@ routes['GET /api/questions'] = (req, res) => {
 routes['POST /api/questions/:id/polish'] = async (req, res, m) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
   limitOrThrow(req, 'polish', 12, 60 * 1000);
-  const id = intIn(m.id, 1, 2147483647, 0);
+  const id = idReq(m.id);
   const original = normalizeQuestion(db.prepare(`SELECT q.*, n.name AS node_name FROM question q
     JOIN node n ON n.id = q.node_id WHERE q.id = ?`).get(id));
   if (!original) return json(res, 404, { error: '题目不存在' });
@@ -1717,7 +1729,7 @@ routes['POST /api/questions/:id/polish'] = async (req, res, m) => {
 routes['GET /api/mastery'] = (req, res) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
   const sp = new URL(req.url, 'http://localhost').searchParams;
-  const domainId = intIn(sp.get('domain_id'), 1, 2147483647, 0);
+  const domainId = idIn(sp.get('domain_id'));
   const where = domainId ? 'WHERE n.domain_id = ?' : '';
   const args = domainId ? [domainId] : [];
   const rows = db.prepare(`SELECT n.id, n.name, n.domain_id, n.mastery, n.parent_id, d.name AS domain_name,
@@ -1820,11 +1832,11 @@ routes['POST /api/challenge/question'] = async (req, res) => {
 routes['GET /api/difficulty/advice'] = (req, res) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
   const sp = new URL(req.url, 'http://localhost').searchParams;
-  const nodeId = intIn(sp.get('node_id'), 1, 2147483647, 0);
+  const nodeId = idIn(sp.get('node_id'));
   if (!nodeId) return json(res, 400, { error: '缺少 node_id' });
   const node = db.prepare('SELECT id, domain_id FROM node WHERE id = ?').get(nodeId);
   if (!node) return json(res, 404, { error: '知识点不存在' });
-  const domainId = intIn(sp.get('domain_id'), 1, 2147483647, 0) || node.domain_id;
+  const domainId = idIn(sp.get('domain_id')) || node.domain_id;
   const nodeRows = db.prepare(`
     SELECT a.is_correct, a.created_at, q.difficulty
     FROM attempt a JOIN question q ON q.id = a.question_id
@@ -1884,7 +1896,7 @@ routes['GET /api/difficulty/advice'] = (req, res) => {
 routes['POST /api/questions'] = async (req, res) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
   const b = await readBody(req);
-  const node = db.prepare('SELECT * FROM node WHERE id = ?').get(intIn(b.node_id, 1, 2147483647, 0));
+  const node = db.prepare('SELECT * FROM node WHERE id = ?').get(idIn(b.node_id));
   if (!node) return json(res, 404, { error: '知识点不存在' });
   const difficulty = intIn(b.difficulty, 1, 5, 1);
   const forceNew = b.force_new === true || b.force_new === 'true';
@@ -1892,7 +1904,7 @@ routes['POST /api/questions'] = async (req, res) => {
   const regenerate = b.regenerate === true || b.regenerate === 'true';
   // 跨领域：关联节点只进入题干与解析；掌握度、错题、复习只记主节点，保证可归因
   const rawRelated = Array.isArray(b.related_node_ids) ? b.related_node_ids : [];
-  let relatedIds = [...new Set(rawRelated.map(v => intIn(v, 1, 2147483647, 0)).filter(id => id > 0 && id !== node.id))]
+  let relatedIds = [...new Set(rawRelated.map(v => idIn(v)).filter(id => id > 0 && id !== node.id))]
     .slice(0, 3).sort((x, y) => x - y);
   const wantOrder = b.type === 'order';
   // 题型/桥接轮换种子：同节点同档已出题数（不落库，读现有题库即可）
@@ -2050,7 +2062,7 @@ routes['POST /api/attempts'] = async (req, res) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
   limitOrThrow(req, 'attempt', 60, 60 * 1000);
   const b = await readBody(req);
-  const q = normalizeQuestion(db.prepare('SELECT * FROM question WHERE id = ?').get(intIn(b.question_id, 1, 2147483647, 0)));
+  const q = normalizeQuestion(db.prepare('SELECT * FROM question WHERE id = ?').get(idIn(b.question_id)));
   if (!q) return json(res, 404, { error: '题目不存在' });
   const isOrder = q.type === 'order';
   const answerGiven = text(b.answer, isOrder ? 4000 : 500);
@@ -2135,7 +2147,7 @@ routes['POST /api/attempts'] = async (req, res) => {
 // 作答后补记错因：结果先出、错因后选，保存后同步更新错题本用于按错因聚类
 routes['POST /api/attempts/:id/error-tags'] = async (req, res, m) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
-  const id = intIn(m.id, 1, 2147483647, 0);
+  const id = idReq(m.id);
   const b = await readBody(req);
   const tags = cleanTags(b.error_tags);
   const attempt = db.prepare('SELECT question_id, node_id FROM attempt WHERE id = ?').get(id);
@@ -2342,13 +2354,13 @@ routes['POST /api/highlights'] = async (req, res) => {
   const text = typeof b.text === 'string' ? b.text.trim().slice(0, 2000) : '';
   if (!text || text.length < 2) return json(res, 400, { error: '划线内容不能为空或过短' });
   const source = ['stem', 'explanation', 'chat', 'option'].includes(b.source) ? b.source : 'explanation';
-  const questionId = intIn(b.question_id, 1, 2147483647, 0) || null;
-  const nodeId = intIn(b.node_id, 1, 2147483647, 0) || null;
-  const domainId = intIn(b.domain_id, 1, 2147483647, 0) || null;
+  const questionId = idIn(b.question_id);
+  const nodeId = idIn(b.node_id);
+  const domainId = idIn(b.domain_id);
   // 从数据库反查题目信息，避免客户端伪造来源
   let stem = '', sourceUrl = '', realNodeId = nodeId, realDomainId = domainId;
-  const materialId = intIn(b.material_id, 1, 2147483647, null);
-  const chunkId = intIn(b.chunk_id, 1, 2147483647, null);
+  const materialId = idIn(b.material_id);
+  const chunkId = idIn(b.chunk_id);
   if (questionId) {
     const row = db.prepare(`SELECT q.stem, q.source_url, q.node_id, n.domain_id FROM question q
       JOIN node n ON n.id = q.node_id WHERE q.id = ?`).get(questionId);
@@ -2367,7 +2379,7 @@ routes['POST /api/highlights'] = async (req, res) => {
 
 routes['PATCH /api/highlights/:id'] = async (req, res, m) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
-  const id = intIn(m.id, 1, 2147483647, 0);
+  const id = idReq(m.id);
   if (!db.prepare('SELECT 1 FROM highlight WHERE id = ?').get(id)) return json(res, 404, { error: '划线不存在' });
   const b = await readBody(req);
   const note = typeof b.note === 'string' ? b.note.trim().slice(0, 1000) : null;
@@ -2378,7 +2390,7 @@ routes['PATCH /api/highlights/:id'] = async (req, res, m) => {
 
 routes['DELETE /api/highlights/:id'] = (req, res, m) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
-  const id = intIn(m.id, 1, 2147483647, 0);
+  const id = idReq(m.id);
   db.prepare('DELETE FROM highlight WHERE id = ?').run(id);
   json(res, 200, { ok: true });
 };
@@ -2403,7 +2415,7 @@ routes['GET /api/highlights/export'] = (req, res) => {
 
 // ---------- 资料（M4）：快照 → 切块 → 摘要 / 清单 / 出题 / 接地问答 ----------
 function loadMaterial(id) {
-  const m = db.prepare('SELECT * FROM material WHERE id = ?').get(intIn(id, 1, 2147483647, 0));
+  const m = db.prepare('SELECT * FROM material WHERE id = ?').get(idIn(id));
   if (!m) fail(404, '资料不存在');
   const chunks = db.prepare('SELECT * FROM material_chunk WHERE material_id = ? ORDER BY idx').all(m.id)
     .map(c => ({ ...c, tags: parseTags(c.tags) }));
@@ -2447,7 +2459,7 @@ routes['POST /api/materials'] = async (req, res) => {
   const title = text(b.title, 120).trim();
   const source = text(b.source_url, 500).trim();
   const content = typeof b.content === 'string' ? b.content.trim().slice(0, 1000000) : '';
-  const domainId = intIn(b.domain_id, 1, 2147483647, null);
+  const domainId = idIn(b.domain_id);
   const claimPolicy = ['article_claim', 'verified', 'mixed'].includes(b.claim_policy) ? b.claim_policy : 'article_claim';
   if (!title) return json(res, 400, { error: '资料标题不能为空' });
   if (!content) return json(res, 400, { error: '资料内容不能为空' });
@@ -2499,7 +2511,7 @@ routes['POST /api/materials/image'] = async (req, res) => {
   const imageUrl = `/uploads/${file}`;
   const title = text(b.title, 120).trim() || (typeof data.title === 'string' ? data.title.trim().slice(0, 120) : '') || '图片资料';
   const created = createMaterial({ title, source: imageUrl, content: lines.join('\n').trim(),
-    domainId: intIn(b.domain_id, 1, 2147483647, null), claimPolicy: 'article_claim', sourceType: 'image' });
+    domainId: idIn(b.domain_id), claimPolicy: 'article_claim', sourceType: 'image' });
   json(res, 200, { ok: true, ...created, image_url: imageUrl, uncertain: list('uncertain') });
 };
 routes['GET /api/materials/:id'] = (req, res, m) => {
@@ -2567,7 +2579,7 @@ routes['POST /api/materials/:id/build'] = async (req, res, m) => {
     if (name && points.length) cleaned.push({ name, points });
   }
   if (!cleaned.length) return json(res, 502, { error: '拆解失败：知识清单为空' });
-  let domainId = intIn(b.domain_id, 1, 2147483647, null) || material.domain_id;
+  let domainId = idIn(b.domain_id) || material.domain_id;
   if (!domainId) {
     const domainName = text(b.domain_name, 120) || material.title;
     const key = `article://material/${material.id}`;
@@ -2613,7 +2625,7 @@ routes['POST /api/materials/:id/questions'] = async (req, res, m) => {
   if (!material.domain_id) return json(res, 400, { error: '请先把资料关联到领域或先拆解知识清单' });
   let nodes = db.prepare('SELECT * FROM node WHERE domain_id = ?').all(material.domain_id);
   if (b.node_id) {
-    const one = nodes.find(n => n.id === intIn(b.node_id, 1, 2147483647, 0));
+    const one = nodes.find(n => n.id === idIn(b.node_id));
     if (!one) return json(res, 404, { error: '知识点不存在' });
     nodes = [one];
   } else nodes = nodes.filter(n => n.parent_id !== null);
@@ -2710,7 +2722,7 @@ routes['POST /api/materials/verify'] = async (req, res) => {
 // 这一组接口只读领域与节点，写诊断卡、诊断结果和产物三张独立表。
 // 出题和作答继续走原版 /api/questions 与 /api/attempts，这里不碰掌握度和任何原版账本。
 function pathDomain(id) {
-  const d = db.prepare('SELECT * FROM domain WHERE id = ?').get(intIn(id, 1, 2147483647, 0));
+  const d = db.prepare('SELECT * FROM domain WHERE id = ?').get(idIn(id));
   if (!d) throw new HttpError(404, '领域不存在');
   return d;
 }
@@ -2891,8 +2903,8 @@ routes['POST /api/memory-cards/generate'] = async (req, res) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
   limitOrThrow(req, 'memory-generate', 10, 60 * 1000);
   const b = await readBody(req);
-  const nodeId = intIn(b.node_id, 1, 2147483647, 0);
-  const materialId = intIn(b.material_id, 1, 2147483647, 0);
+  const nodeId = idIn(b.node_id);
+  const materialId = idIn(b.material_id);
   const count = intIn(b.count, 1, 20, 5);
   let nodes = [];
   if (nodeId) {
@@ -2932,7 +2944,7 @@ routes['POST /api/memory-cards/generate'] = async (req, res) => {
 };
 routes['POST /api/memory-cards/:id/review'] = async (req, res, m) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
-  const id = intIn(m.id, 1, 2147483647, 0);
+  const id = idReq(m.id);
   const card = db.prepare('SELECT * FROM memory_card WHERE id = ?').get(id);
   if (!card) return json(res, 404, { error: '卡片不存在' });
   const b = await readBody(req);
@@ -3033,7 +3045,7 @@ routes['POST /api/chat'] = async (req, res) => {
   limitOrThrow(req, 'chat', 20, 60 * 1000);
   if (chatStreams >= 2) fail(429, '同时进行的对话过多，请稍后再试');
   const b = await readBody(req);
-  const q = normalizeQuestion(db.prepare('SELECT * FROM question WHERE id = ?').get(intIn(b.question_id, 1, 2147483647, 0)));
+  const q = normalizeQuestion(db.prepare('SELECT * FROM question WHERE id = ?').get(idIn(b.question_id)));
   if (!q) return json(res, 404, { error: '题目不存在' });
   const content = text(b.content, 2000);
   if (!content.trim()) fail(400, '追问内容不能为空');

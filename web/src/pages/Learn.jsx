@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState, useMemo } from 're
 import { api, streamChat, toast } from '../api.js';
 import { navigate } from '../App.jsx';
 import Highlightable from '../components/Highlightable.jsx';
+import { useRequestGuard } from '../hooks/useRequestGuard.js';
 
 const ERROR_TAGS = ['概念不清', '计算失误', '审题偏差', '纯手滑'];
 const DIFF_LABEL = { 1: '入门', 2: '基础', 3: '进阶', 4: '挑战', 5: '硬核' };
@@ -34,16 +35,16 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
   const [streaming, setStreaming] = useState(false);
   const [theory, setTheory] = useState(null); // 当前知识点的理论卡，按需加载
   const [theoryOpen, setTheoryOpen] = useState(false);
-  const theorySeqRef = useRef(0); // 切题时递增，旧请求回来不能覆盖新题的理论卡
-  const challengingRef = useRef(false); // 防连点综合挑战
-  // 切题时重置理论卡：递增序号让在途的旧请求作废
-  const resetTheory = () => { theorySeqRef.current++; setTheory(null); setTheoryOpen(false); };
+  const theoryGuard = useRequestGuard(); // 切题时作废在途请求，旧响应不能覆盖新题的理论卡
+  const challengeGuard = useRequestGuard({ single: true }); // 防连点综合挑战
+  // 切题时重置理论卡：让在途的旧请求作废
+  const resetTheory = () => { theoryGuard.invalidate(); setTheory(null); setTheoryOpen(false); };
   const [difficulty, setDifficulty] = useState(1);
   const [autoDifficulty, setAutoDifficulty] = useState(() => localStorage.getItem('qw_auto_difficulty') !== '0');
   const autoRef = useRef(autoDifficulty);
   autoRef.current = autoDifficulty;
   const [advice, setAdvice] = useState(null); // 该知识点的自适应难度建议
-  const adviceSeqRef = useRef(0); // 建议请求序号：答完与切知识点会各发一次，旧响应不能覆盖新建议
+  const adviceGuard = useRequestGuard(); // 建议请求：答完与切知识点会各发一次，旧响应不能覆盖新建议
   const chatEndRef = useRef(null);
   const questionCardRef = useRef(null);
   const cardHeightRef = useRef(0); // 切题前卡片高度，出题动画期间占位，避免页面骤缩把滚动位置弹回顶部
@@ -115,14 +116,12 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
   };
   useEffect(() => { loadDomain(); loadHighlights(); }, [domainId, focusNode, focusQuestion]);
 
-  const loadAdvice = async (nodeId) => {
-    if (!nodeId) return null;
-    const seq = ++adviceSeqRef.current;
-    try {
-      const r = await api(`/api/difficulty/advice?node_id=${nodeId}&domain_id=${domainId}`);
-      if (seq === adviceSeqRef.current) setAdvice(r); // 只让最后一次请求刷新建议条
-      return r;
-    } catch { return null; }
+  const loadAdvice = (nodeId) => {
+    if (!nodeId) return Promise.resolve(null);
+    return adviceGuard.run(
+      () => api(`/api/difficulty/advice?node_id=${nodeId}&domain_id=${domainId}`),
+      { onSuccess: setAdvice, onError: () => {} }, // 建议条失败不打扰用户
+    );
   };
 
   useEffect(() => { chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }, [chat]);
@@ -220,33 +219,39 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
     }
   };
 
-  const startChallenge = async () => {
-    if (!challenge?.unlocked || challengingRef.current) return;
-    challengingRef.current = true;
+  const startChallenge = () => {
+    if (!challenge?.unlocked) return;
     setPhase('asking');
-    try {
-      const data = await api('/api/challenge/question', {
+    return challengeGuard.run(
+      () => api('/api/challenge/question', {
         method: 'POST', body: JSON.stringify({ domain_id: Number(domainId), seq: challenge.ready_count }),
-      });
-      setQuestion(data.question);
-      resetTheory();
-      setSelected(null); setOrderDraft([]); setResult(null); setChat([]);
-      askStartRef.current = Date.now();
-      setPhase('ready');
-      toast(`综合挑战 · ${data.primary.name} × ${data.related.name}`, 'ok');
-    } catch (e) {
-      toast(e.message || '综合题生成失败', 'err');
-      setPhase('idle');
-    } finally { challengingRef.current = false; }
+      }),
+      {
+        onSuccess: (data) => {
+          setQuestion(data.question);
+          resetTheory();
+          setSelected(null); setOrderDraft([]); setResult(null); setChat([]);
+          askStartRef.current = Date.now();
+          setPhase('ready');
+          toast(`综合挑战 · ${data.primary.name} × ${data.related.name}`, 'ok');
+        },
+        onError: (e) => {
+          toast(e.message || '综合题生成失败', 'err');
+          setPhase('idle');
+        },
+      },
+    );
   };
 
-  const loadTheory = async () => {
+  const loadTheory = () => {
     if (!question?.node_id || theory) return;
-    const seq = ++theorySeqRef.current;
-    try {
-      const data = await api(`/api/nodes/${question.node_id}/theory`);
-      if (seq === theorySeqRef.current) setTheory(data.card);
-    } catch (e) { if (seq === theorySeqRef.current) toast(e.message || '理论卡加载失败', 'err'); }
+    return theoryGuard.run(
+      () => api(`/api/nodes/${question.node_id}/theory`),
+      {
+        onSuccess: (data) => setTheory(data.card),
+        onError: (e) => toast(e.message || '理论卡加载失败', 'err'),
+      },
+    );
   };
 
   const submitAnswer = async () => {
@@ -374,9 +379,9 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
             <strong>{domain.name}</strong>
           </div>
           <button className={`btn sm ${challenge?.unlocked ? 'primary' : 'ghost'}`}
-            disabled={!challenge?.unlocked} onClick={startChallenge}
+            disabled={!challenge?.unlocked || challengeGuard.busy} onClick={startChallenge}
             title={challenge?.unlocked ? '从已熟悉的知识点出跨章综合题' : challenge?.reason || '综合挑战未解锁'}>
-            {challenge?.unlocked ? '🏆 综合挑战' : `🔒 综合挑战 ${challenge?.ready_count || 0}/${challenge?.need_nodes || 3}`}
+            {challengeGuard.busy ? '正在出题…' : challenge?.unlocked ? '🏆 综合挑战' : `🔒 综合挑战 ${challenge?.ready_count || 0}/${challenge?.need_nodes || 3}`}
           </button>
           <button className="btn ghost sm" disabled={!nodes.length} title="让两个领域的知识互相充当情境与工具"
             onClick={openCross}>🔗 跨领域</button>

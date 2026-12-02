@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { api, toast } from '../api.js';
 import { navigate } from '../App.jsx';
+import { useRequestGuard } from '../hooks/useRequestGuard.js';
 import IntuitionCard from '../components/IntuitionCard.jsx';
 import CausalGraph from '../components/CausalGraph.jsx';
 import MicroLab from '../components/MicroLab.jsx';
@@ -51,7 +52,7 @@ export default function Path({ domainId }) {
   const [quiz, setQuiz] = useState(null);
   const [quizPicked, setQuizPicked] = useState(-1);
   const [quizResult, setQuizResult] = useState(null);
-  const reqSeqRef = useRef(0);
+  const contentGuard = useRequestGuard(); // 换阶段时作废在途请求，避免慢响应覆盖新阶段
 
   const load = async () => {
     try {
@@ -105,18 +106,20 @@ export default function Path({ domainId }) {
     } catch (e) { toast(e.message, 'err'); }
   };
 
-  const loadStageContent = async (n) => {
-    const seq = reqSeqRef.current + 1; reqSeqRef.current = seq;
+  const loadStageContent = (n) => {
     setLoadingContent(true); setContent(null); setFillOk(false); setStage4Fill(''); setStage4Checked(false); setRegenerating(false); setQuizPicked(-1); setQuizResult(null); setQuiz(null);
     setTransferAnswer(''); setTransferResult(null);
-    try {
+    // 先读缓存，没有再生成；两步共用一次请求序号，切阶段时整体作废
+    return contentGuard.run(async () => {
       const r = await api(`/api/path/content/${domainId}?stage=${n}`);
-      if (seq !== reqSeqRef.current) return;
-      if (r.content && Object.keys(r.content).length) { setContent(r.content); return; }
+      if (r.content && Object.keys(r.content).length) return r.content;
       const g = await api(`/api/path/content/${domainId}`, { method: 'POST', body: JSON.stringify({ domain_id: Number(domainId), stage: n }) });
-      if (seq === reqSeqRef.current) setContent(g.content);
-    } catch (e) { if (seq === reqSeqRef.current) toast(e.message, 'err'); }
-    finally { if (seq === reqSeqRef.current) setLoadingContent(false); }
+      return g.content;
+    }, {
+      // onSuccess/onError 只在响应仍然有效时触发，被新阶段顶掉的请求不会误清 loading
+      onSuccess: (c) => { setContent(c); setLoadingContent(false); },
+      onError: (e) => { toast(e.message, 'err'); setLoadingContent(false); },
+    });
   };
 
   useEffect(() => { if (view === 'path' && stage) loadStageContent(stage); }, [view, stage]);

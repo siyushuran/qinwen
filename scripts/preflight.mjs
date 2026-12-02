@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
 const FULL = args.includes('--full');
+const DEPLOY = args.includes('--deploy');
 const bumpAt = args.indexOf('--bump');
 
 const results = [];
@@ -164,6 +165,60 @@ function checkSilentCatch() {
   else add('PASS', 'C7', '没有空 catch 吞异常');
 }
 
+// ---------- C9 部署前置：工作区必须干净，且改动都已推送 ----------
+function checkDeployReady() {
+  if (!DEPLOY) return add('SKIP', 'C9', '未做部署前置检查', '发版前加 --deploy');
+  // 注意：不要对整段输出 trim，porcelain 第一行以空格开头（工作区修改），trim 会吃掉状态位
+  const dirty = git(['status', '--porcelain']).split('\n').filter((l) => l.trim());
+  if (dirty.length) {
+    const files = dirty.slice(0, 8).map((l) => l.slice(3)).join(', ');
+    return add('FAIL', 'C9', '工作区不干净', `未提交：${files}${dirty.length > 8 ? ' 等' : ''}；部署的不能是没入库的代码`);
+  }
+  let ahead = 0;
+  try {
+    ahead = Number(git(['rev-list', '--count', '@{u}..HEAD']).trim());
+  } catch {
+    return add('WARN', 'C9', '分支没有上游', '无法确认是否已推送；首次推送后此项自动生效');
+  }
+  if (ahead > 0) return add('FAIL', 'C9', `有 ${ahead} 个提交未推送`, 'NAS 若从远端拉取会拿到旧代码；先 push 再部署');
+  add('PASS', 'C9', '工作区干净且已同步远端');
+}
+
+// ---------- C10 参数语义：ID 不许用会钳制的 intIn ----------
+function checkIdParams() {
+  const src = read('server/server.mjs');
+  const bad = [];
+  src.split('\n').forEach((line, i) => {
+    if (/^\s*(\/\/|\*)/.test(line)) return;
+    for (const m of line.matchAll(/intIn\(\s*([^,]+),/g)) {
+      const arg = m[1].trim();
+      if (/(^|\W)id$/.test(arg) || /_id$/.test(arg) || /\.id$/.test(arg)) bad.push(`L${i + 1} ${arg}`);
+    }
+  });
+  if (bad.length) {
+    add('FAIL', 'C10', 'ID 参数不能用 intIn', `${bad.slice(0, 6).join('; ')}${bad.length > 6 ? ` 等 ${bad.length} 处` : ''}；ID 用 idIn/idReq，量值才用 intIn`);
+  } else add('PASS', 'C10', 'ID 参数已全部走严格校验');
+}
+
+// ---------- C11 前端异步统一走守卫，禁止各页面自己发明序号 ----------
+function checkRequestGuard() {
+  const root = path.join(ROOT, 'web/src');
+  const offenders = [];
+  const walk = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) { walk(p); continue; }
+      if (!/\.jsx?$/.test(e.name)) continue;
+      if (p.endsWith(path.join('hooks', 'useRequestGuard.js'))) continue;
+      const rel = path.relative(ROOT, p).split(path.sep).join('/');
+      if (/seqRef|SeqRef/.test(fs.readFileSync(p, 'utf8'))) offenders.push(rel);
+    }
+  };
+  walk(root);
+  if (offenders.length) add('FAIL', 'C11', '前端请求需走 useRequestGuard', `${offenders.join(', ')} 手写了序号；改用 guard.run / guard.invalidate`);
+  else add('PASS', 'C11', '前端异步请求统一走守卫');
+}
+
 // ---------- C8 回归测试 ----------
 function checkTests() {
   if (!FULL) return add('SKIP', 'C8', '未跑回归测试', '加 --full 运行全部 server/*-test.mjs');
@@ -188,6 +243,9 @@ checkBuildMarker();
 checkVersionBumped();
 checkDistIntegrity();
 checkSilentCatch();
+checkDeployReady();
+checkIdParams();
+checkRequestGuard();
 checkTests();
 
 const width = Math.max(...results.map((r) => r.title.length));

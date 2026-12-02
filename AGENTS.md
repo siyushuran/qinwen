@@ -39,18 +39,22 @@
 | C6 | `dist` 引用的 assets 必须存在，且不比源码旧 | 12-02 白屏（引用了已删除的旧 JS） |
 | C7 | 没有空 catch | 静默失败类 |
 | C8 | 17 套回归全绿 | 每次改动 |
+| C9 | 部署前工作区干净、提交已推送（`--deploy` 才检查） | 11-27 本地没提交就部署，用户「改完仍一样」 |
+| C10 | ID 参数不许用钳制的 `intIn` | intIn 钳制类 Bug 复发 3 次 |
+| C11 | 前端异步不许手写序号，统一走 `useRequestGuard` | 竞态复发 2 次（11-27、12-02） |
 
 ## 部署（固定串，禁止临场发挥）
-1. `node scripts/preflight.mjs --bump YYYY-MM-DD.N` → `cd web && npm run build` → `node scripts/preflight.mjs --full`
-2. 备份 DB 三件套到 `backup/<原因>-<日期>/`（先停容器）
-3. fnOS 上传：路径用 `//vol2/1000/...` 双斜杠；**必须 `--overwrite replace`**，`rename` 会留 `_1` 副本且旧文件不覆盖
-4. 删掉旧哈希 assets（`index.html` 已不引用的）
-5. `docker restart qingwen-practice`
-6. `node verify.js https://qw.icge.top:1487 web/dist` —— 通过才算发完；只看 `curl` 200 或 health 不算
+1. 先提交并推送：**部署的必须是已入库的代码**，工作区脏或本地提交没推上去，NAS 拉到的就是旧代码
+2. `node scripts/preflight.mjs --bump YYYY-MM-DD.N` → `cd web && npm run build` → `node scripts/preflight.mjs --full --deploy`
+3. 备份 DB 三件套到 `backup/<原因>-<日期>/`（先停容器）
+4. fnOS 上传：路径用 `//vol2/1000/...` 双斜杠；**必须 `--overwrite replace`**，`rename` 会留 `_1` 副本且旧文件不覆盖
+5. 删掉旧哈希 assets（`index.html` 已不引用的）
+6. `docker restart qingwen-practice`
+7. `node verify.js https://qw.icge.top:1487 web/dist` —— 通过才算发完；只看 `curl` 200 或 health 不算
 
 ## 已知坑（门禁没覆盖的部分，靠自觉）
-- 可选整数查询参数不要用带默认值的 `intIn()`（会把缺失值钳成下限、把 -1 钳成 1）。已出现 3 次：11-25 划线全被过滤、12-01 批量润色参数、12-02 负数 domain_id。查询参数用局部 `qi()`，ID 用 `positiveId()`
-- 异步请求回来必须比序号（`adviceSeqRef` / `theorySeqRef` 模式），切题时递增让在途响应作废；按钮加 in-flight 保护防连点。竞态已复发 2 次
+- **ID 参数用 `idIn`/`idReq`，不要用 `intIn`**。`intIn` 是钳制语义（`-1` 变 1、缺失变下限），对 ID 等于绕过校验，已复发 3 次。`intIn` 只留给难度、条数、天数、时区、阶段这类量值；门禁 C10 会拦
+- 异步请求统一用 `web/src/hooks/useRequestGuard.js`：`guard.run()` 处理「旧响应覆盖新状态」，`{ single: true }` 处理连点，切题时 `guard.invalidate()`。不要再手写 `useRef(0)` 记序号（竞态已复发 2 次），门禁 C11 会拦
 - 出题/理论卡/挑战凡是「查缓存 → 调模型 → 写库」的段落，整体包 `withNodeLock()`
 - 新增表必须在 `purgeNodes()` 和两处节点删除里补清理，否则孤儿数据累积
 - 模型输出一律当不可信：润色后答案按下标回填、选项数不变；桥接题必须校验真的提到关联知识点；理论卡 `[n]` 必须在召回 idx 集合内
