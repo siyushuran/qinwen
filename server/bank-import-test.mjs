@@ -41,6 +41,30 @@ async function call(p, { method = 'GET', token, body } = {}) {
   return { status: resp.status, data };
 }
 
+// 题库文件属于另一个仓库（munger-kb）。干净检出（CI、新机器）没有它，
+// 就现造一份同规模的题库，保证这条链路照样被测到，而不是悄悄跳过。
+function buildFixture() {
+  const rows = [];
+  for (let f = 1; f <= 14; f++) {
+    for (let n = 1; n <= 15; n++) {
+      const nodeName = `模型${String(f).padStart(2, '0')}-${String(n).padStart(2, '0')}`;
+      rows.push({
+        bank_id: `fixture-${f}-${n}`,
+        domain_name: `学科${String(f).padStart(2, '0')}`,
+        node_name: nodeName,
+        type: 'single',
+        difficulty: 1,
+        stem: `${nodeName} 的核心判断是什么？`,
+        options: ['选项甲', '选项乙', '选项丙'],
+        answer: '选项乙',
+        explanation: '解析',
+        source_url: `https://example.com/${f}/${n}`,
+      });
+    }
+  }
+  return rows;
+}
+
 try {
   let ok = false;
   for (let i = 0; i < 60; i++) {
@@ -54,8 +78,13 @@ try {
   assert(setup.status === 200, 'setup 失败 ' + JSON.stringify(setup.data));
   const token = setup.data.token;
 
-  const questions = fs.readFileSync(BANK_FILE, 'utf8').trim().split(/\r?\n/).map(l => JSON.parse(l));
-  console.log(`题库文件 ${BANK_FILE}，共 ${questions.length} 题`);
+  const external = fs.existsSync(BANK_FILE);
+  const questions = external
+    ? fs.readFileSync(BANK_FILE, 'utf8').trim().split(/\r?\n/).map(l => JSON.parse(l))
+    : buildFixture();
+  console.log(external
+    ? `题库文件 ${BANK_FILE}，共 ${questions.length} 题`
+    : `未找到 ${BANK_FILE}，改用内置 fixture（${questions.length} 题）`);
 
   // 分批导入（模拟客户端）
   let created = 0, skipped = 0;
@@ -93,7 +122,8 @@ try {
   const sample = questions.find(q => q.difficulty === 1 && q.type === 'single');
   const sampleNode = modelNodes.find(n => n.name === sample.node_name);
   assert(sampleNode, '找不到样例节点');
-  const qres = await call('/api/questions', { method: 'POST', token, body: { node_id: sampleNode.id, difficulty: 1 } });
+  // 关掉七三穿插：这里测的是题库导入命中，不该被自动跨节点组题带偏（那会走模型分支）
+  const qres = await call('/api/questions', { method: 'POST', token, body: { node_id: sampleNode.id, difficulty: 1, interleave: false } });
   assert(qres.status === 200, '出题失败 ' + JSON.stringify(qres.data));
   const served = qres.data.question;
   assert(served.model === 'munger-kb', '应命中导入题，实际 model=' + served.model);
