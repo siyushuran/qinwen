@@ -8,6 +8,7 @@
 - 前端：`cd web && npm install && npm run dev`；`npm run build` 产出 `web/dist/`（被 .gitignore 忽略，不进 Git），由后端同进程托管
 - 测试（临时库 + 模拟模型，不影响线上）：`server/*-test.mjs`，共 19 套，`--full` 会全部跑
 - 存量题答案位置重排：`node server/shuffle-answers.mjs --dry-run` 先看分布，去掉 `--dry-run` 才写库（先备份 DB 三件套）
+- 答案位置巡检：`node server/verify-answer-order.mjs`（exit 0 才算达标；单选每位置 15%~35%，判断 35%~65%）
 - 门禁：`node scripts/preflight.mjs`（秒级）；`--full` 追加全部回归；`--bump YYYY-MM-DD.N` 同步版本水印
 - 部署验收：`node verify.js <URL> web/dist`（唯一验收标准，看「线上 HTML 引用的资源是否真实可访问」）
 - 一次性文章导入：`QW_TOKEN=<token> node server/seed-article.mjs <站点URL> <资料.md> [领域名]`；令牌也可由 `QW_DB=<只读库副本>` 从 setting 表读取
@@ -65,6 +66,7 @@
 6. `docker restart qingwen-practice`；`inspect` 看 `RestartCount` 与 `State.Error`，起来就重启说明代码有问题
 7. `node verify.js https://qw.icge.top:1487 web/dist` —— 通过才算发完；只看 `curl` 200 或 health 不算
 8. 抽查拆出去的路由是否注册成功：未登录访问 `/api/path/state/1`、`/api/highlights` 应返回 **401 而不是 404**（404 = 模块没加载）
+9. 重排过存量题时要额外验分布：容器内跑 `verify-answer-order.mjs`，exit 0 才算达标。容器的 stdout 看不见，只能靠退出码；要留证据就 `--out` 写到静态目录，`curl` 取完立刻删
 
 ## 已知坑（门禁没覆盖的部分，靠自觉）
 - **ID 参数用 `idIn`/`idReq`，不要用 `intIn`**。`intIn` 是钳制语义（`-1` 变 1、缺失变下限），对 ID 等于绕过校验，已复发 3 次。`intIn` 只留给难度、条数、天数、时区、阶段这类量值；门禁 C10 会拦
