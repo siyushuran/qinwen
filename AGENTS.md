@@ -52,10 +52,14 @@
 1. 先提交并推送：**部署的必须是已入库的代码**，工作区脏或本地提交没推上去，NAS 拉到的就是旧代码
 2. `node scripts/preflight.mjs --bump YYYY-MM-DD.N` → `cd web && npm run build` → `node scripts/preflight.mjs --full --deploy`
 3. 备份 DB 三件套到 `backup/<原因>-<日期>/`（先停容器）
-4. fnOS 上传：路径用 `//vol2/1000/...` 双斜杠；**必须 `--overwrite replace`**，`rename` 会留 `_1` 副本且旧文件不覆盖
+4. fnOS 上传（PowerShell 调 `fnos-cli.cmd`，profile `home`；Git Bash 传 `/vol2/...` 会被判 Unsupported path）。**必须 `--overwrite replace`**，`rename` 会留 `_1` 副本且旧文件不覆盖。要传的清单：
+   - `server/server.mjs` **加整个 `server/routes/` 目录**——拆模块后漏传 routes 会直接启动失败（容器起不来，health 全挂）
+   - `web/dist/index.html`、`web/dist/assets/` 下新增的哈希文件
+   - 上传后核对远端字节数与本地一致，不一致就是没覆盖或传截断
 5. 删掉旧哈希 assets（`index.html` 已不引用的）
-6. `docker restart qingwen-practice`
+6. `docker restart qingwen-practice`；`inspect` 看 `RestartCount` 与 `State.Error`，起来就重启说明代码有问题
 7. `node verify.js https://qw.icge.top:1487 web/dist` —— 通过才算发完；只看 `curl` 200 或 health 不算
+8. 抽查拆出去的路由是否注册成功：未登录访问 `/api/path/state/1`、`/api/highlights` 应返回 **401 而不是 404**（404 = 模块没加载）
 
 ## 已知坑（门禁没覆盖的部分，靠自觉）
 - **ID 参数用 `idIn`/`idReq`，不要用 `intIn`**。`intIn` 是钳制语义（`-1` 变 1、缺失变下限），对 ID 等于绕过校验，已复发 3 次。`intIn` 只留给难度、条数、天数、时区、阶段这类量值；门禁 C10 会拦
