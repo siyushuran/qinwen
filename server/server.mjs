@@ -25,7 +25,11 @@ async function generateCheckedText(gen, fields, maxRetry = 1) {
 async function generateCardText(domain, ctx) {
   const prompt = promptPathCards(domain.name, ctx.nodes, ctx.summary);
   const make = async () => {
-    const parsed = JSON.parse(await llmChat([{ role: 'user', content: prompt }], { json: true, model: 'fast' }));
+    const parsed = await llmJson([{ role: 'user', content: prompt }], {
+      opts: { model: 'fast' },
+      tries: 1, // 外层还有通用卡兜底，这里不再二次重试
+      validate: (x) => { if (!x || typeof x !== 'object') invalidOutput('诊断卡输出不是对象'); },
+    });
     const raw = Array.isArray(parsed?.cards) ? parsed.cards : [];
     return { cards: PATH_DIMENSIONS.map((dim, i) => {
       const r = raw.find(x => Number(x?.idx) === i + 1) || {};
@@ -393,6 +397,47 @@ async function llmChat(messages, opts = {}) {
   }
 }
 
+// ---------- 模型输出统一校验 ----------
+// 模型输出一律当不可信。这里统一做三件事：容错解析、结构/语义校验、失败重试一次。
+// 校验用 invalidOutput() 报错才会触发重试；网络/鉴权/限流错误直接抛出，重试只会放大延迟。
+class ModelOutputError extends Error {}
+function invalidOutput(msg) { throw new ModelOutputError(msg); }
+
+// 兼容 ```json 包裹、以及前后夹带解释文字的情况
+function parseModelJson(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) invalidOutput('模型没有返回内容');
+  let s = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  const start = s.search(/[[{]/);
+  const end = Math.max(s.lastIndexOf('}'), s.lastIndexOf(']'));
+  if (start < 0 || end <= start) invalidOutput('模型输出不是 JSON');
+  try {
+    return JSON.parse(s.slice(start, end + 1));
+  } catch {
+    invalidOutput('模型输出不是合法 JSON');
+  }
+}
+
+// 返回校验通过的结构化数据；两次都不合格才抛 ModelOutputError 给调用方降级或报错
+async function llmJson(messages, { validate, retryHint, opts = {}, tries = 2 } = {}) {
+  let last;
+  for (let i = 0; i < tries; i++) {
+    const msgs = i === 0 ? messages : [...messages, {
+      role: 'user',
+      content: retryHint || '上一次的输出不符合要求。只输出一个 JSON 对象，不要解释，不要用 Markdown 代码块包裹。',
+    }];
+    try {
+      const data = parseModelJson(await llmChat(msgs, { json: true, ...opts }));
+      if (validate) validate(data);
+      return data;
+    } catch (e) {
+      if (!(e instanceof ModelOutputError)) throw e;
+      last = e;
+      console.warn('[qingwen] 模型输出不合格，重试一次：', e.message);
+    }
+  }
+  throw last;
+}
+
 // ---------- 三条核心 Prompt（方案 7.2，带版本号） ----------
 const PROMPT_VER = getSetting('prompt_ver') || 'v1';
 
@@ -601,12 +646,21 @@ function applyPolishedText(original, r) {
 // 出题链路自动润色：生成后立刻过一遍文字，失败时回退原文，不让整道题生成失败。
 async function autoPolish(q, nodeName, relatedNodes = []) {
   try {
-    const content = await llmChat([{ role: 'user', content: promptPolishQuestion(q, nodeName) }], { json: true, temperature: 0.5 });
-    const polished = applyPolishedText(q, JSON.parse(content));
-    // 跨领域题改写后仍需真的提到关联知识点，否则桥退化成两张皮
-    const body = `${polished.stem}\n${polished.explanation}\n${typeof q.bridge === 'string' ? q.bridge : ''}`;
-    if (relatedNodes.some(rn => !mentionsNode(body, rn.name))) throw new Error('bridge lost after polish');
-    return { ...q, ...polished };
+    // 润色最容易出的事故是答案/选项被挪位，其次是桥接说明被改写掉。
+    // 两者都在 validate 里判，不合格重试一次，仍不行就回退原文，不让整题失败。
+    const check = (d) => {
+      let polished;
+      try { polished = applyPolishedText(q, d); } catch (e) { invalidOutput(e.message); }
+      const body = `${polished.stem}\n${polished.explanation}\n${typeof q.bridge === 'string' ? q.bridge : ''}`;
+      if (relatedNodes.some(rn => !mentionsNode(body, rn.name))) invalidOutput('润色后丢掉了关联知识点');
+      return polished;
+    };
+    const data = await llmJson([{ role: 'user', content: promptPolishQuestion(q, nodeName) }], {
+      opts: { temperature: 0.5 },
+      validate: check,
+      retryHint: '上一次润色改动了答案或选项。只改文字，保持选项数量、顺序和正确选项位置不变，输出同样结构的 JSON。',
+    });
+    return { ...q, ...check(data) };
   } catch (e) {
     console.error('[qingwen] 自动润色失败，回退原文', e.message);
     return q;
@@ -1337,7 +1391,7 @@ const routes = {};
 // 健康检查
 routes['GET /api/health'] = (req, res) => json(res, 200, {
   ok: true, model_configured: modelAvailable(), time: now(),
-  build: '2026-12-02.5', advice_version: 2, polish_version: 2,
+  build: '2026-12-02.6', advice_version: 2, polish_version: 2,
   theory_version: 2, mastery_version: 2, interleave_version: 2, challenge_version: 2,
   home_version: 1, path_version: 1,
 });
@@ -1487,8 +1541,9 @@ routes['POST /api/domains/:id/build'] = async (req, res, m) => {
   if (!modelAvailable()) return json(res, 500, { error: '模型未配置：请先在设置页填写模型配置' });
   let data;
   try {
-    const content = await llmChat([{ role: 'user', content: promptBuildList(d.name, levelDesc) }], { json: true });
-    data = JSON.parse(content);
+    data = await llmJson([{ role: 'user', content: promptBuildList(d.name, levelDesc) }], {
+      validate: (x) => { if (!x || typeof x !== 'object' || !Array.isArray(x.facets)) invalidOutput('拆解结果缺少 facets'); },
+    });
   } catch (e) {
     if (e instanceof HttpError) throw e;
     return json(res, 502, { error: '拆解失败：模型输出不可用，请重试' });
@@ -1556,9 +1611,10 @@ routes['GET /api/nodes/:id/theory'] = async (req, res, m) => {
     const picked = retrieveChunks(chunks.map(c => ({ ...c, heading: c.heading || '' })), node.name, 6);
     let content;
     try {
-      const out = await llmChat([{ role: 'user', content: promptTheoryCard(node.name, picked) }], { json: true });
-      const parsed = JSON.parse(out);
-      if (!parsed || typeof parsed.content !== 'string' || !parsed.content.trim()) throw new Error('invalid theory card');
+      // 结构不对重试一次，两次都拿不到再走 502 降级，不把半成品塞进缓存
+      const parsed = await llmJson([{ role: 'user', content: promptTheoryCard(node.name, picked) }], {
+        validate: (p) => { if (!p || typeof p.content !== 'string' || !p.content.trim()) invalidOutput('理论卡缺少正文'); },
+      });
       content = parsed.content.trim().slice(0, 4000);
       // 有资料时剔除幻觉编号：只保留指向真实召回片段的 [n]，避免把用户导向错误出处
       if (picked.length) {
@@ -1710,8 +1766,12 @@ routes['POST /api/questions/:id/polish'] = async (req, res, m) => {
   await withNodeLock(original.node_id, async () => {
     try {
       const prompt = promptPolishQuestion(original, original.node_name);
-      const content = await llmChat([{ role: 'user', content: prompt }], { json: true, temperature: 0.5 });
-      const p = applyPolishedText(original, JSON.parse(content));
+      const d = await llmJson([{ role: 'user', content: prompt }], {
+        opts: { temperature: 0.5 },
+        validate: (x) => { try { applyPolishedText(original, x); } catch (e) { invalidOutput(e.message); } },
+        retryHint: '上一次润色改动了答案或选项。只改文字，保持选项数量、顺序和正确选项位置不变。',
+      });
+      const p = applyPolishedText(original, d);
       const updated = transaction(() => {
         db.prepare(`UPDATE question SET stem = ?, options = ?, answer = ?, explanation = ?, prompt_ver = ? WHERE id = ?`)
           .run(p.stem, JSON.stringify(p.options), p.answer, p.explanation, `${original.prompt_ver || 'v1'}-polish`, id);
@@ -1790,21 +1850,27 @@ routes['POST /api/challenge/question'] = async (req, res) => {
     }
     const prompt = promptBridgeQuestion({ name: main.name }, [other], main.cognitive_level,
       difficulty, interests, bridgeType, [], framing);
-    try {
-      const content = await llmChat([{ role: 'user', content: prompt }], { json: true });
-      const q = JSON.parse(content);
-      if (!q || typeof q.stem !== 'string' || !q.stem.trim()) throw new Error('invalid question');
-      const bridge = typeof q.bridge === 'string' ? q.bridge.trim().slice(0, 300) : '';
-      if (bridge.length < 4) throw new Error('missing bridge');
-      const body = `${q.stem}\n${typeof q.explanation === 'string' ? q.explanation : ''}\n${bridge}`;
-      if (!mentionsNode(body, other.name)) throw new Error('bridge not grounded');
-      const type = q.type === 'judge' ? 'judge' : 'single';
+    const normalizeChallenge = (d) => {
+      if (!d || typeof d.stem !== 'string' || !d.stem.trim()) invalidOutput('题目缺少题干');
+      const bridge = typeof d.bridge === 'string' ? d.bridge.trim().slice(0, 300) : '';
+      if (bridge.length < 4) invalidOutput('跨领域题缺少桥接说明');
+      const body = `${d.stem}\n${typeof d.explanation === 'string' ? d.explanation : ''}\n${bridge}`;
+      if (!mentionsNode(body, other.name)) invalidOutput(`题干与解析没有真的提到「${other.name}」`);
+      const type = d.type === 'judge' ? 'judge' : 'single';
       const options = type === 'judge' ? ['正确', '错误']
-        : (Array.isArray(q.options) ? q.options : []).filter(o => typeof o === 'string' && o.trim())
+        : (Array.isArray(d.options) ? d.options : []).filter(o => typeof o === 'string' && o.trim())
           .map(o => o.trim().slice(0, 300)).slice(0, 6);
-      const answer = typeof q.answer === 'string' ? q.answer.trim().slice(0, 300) : '';
-      if (options.length < 2 || answerIndex(answer, options, true) < 0) throw new Error('invalid answer');
-      const normalized = { type, stem: q.stem, options, answer, explanation: q.explanation || '', bridge };
+      const answer = typeof d.answer === 'string' ? d.answer.trim().slice(0, 300) : '';
+      if (options.length < 2 || answerIndex(answer, options, true) < 0) invalidOutput('答案不在选项里');
+      return { type, stem: d.stem, options, answer, explanation: d.explanation || '', bridge };
+    };
+    try {
+      const raw = await llmJson([{ role: 'user', content: prompt }], {
+        validate: (d) => normalizeChallenge(d),
+        retryHint: '上一次输出不能用作综合挑战题。严格按 JSON 结构重写，并真的把两个知识点联系起来，答案必须是某个选项的原文。',
+      });
+      const normalized = normalizeChallenge(raw);
+      const { type, options, answer, bridge } = normalized;
       const polished = await autoPolish(normalized, main.name, [other]);
       inserted = transaction(() => {
         const r = db.prepare(`INSERT INTO question (node_id, type, difficulty, stem, options, answer, explanation,
@@ -1972,40 +2038,50 @@ routes['POST /api/questions'] = async (req, res) => {
           : promptMakeQuestion(node.name, node.cognitive_level, difficulty, interests, avoidStems, framing);
       // 文案护栏：题干、选项、解析先过一遍禁令，命中就重写一次。
       // 两轮都没写干净也保留这道题，别因为措辞问题让用户没题可做。
-      const makeQuestion = async () => JSON.parse(await llmChat([{ role: 'user', content: prompt }], { json: true }));
-      let q = await makeQuestion();
-      let wordIssues = scanGenerated(q, QUESTION_TEXT_FIELDS);
-      if (wordIssues.length) { q = await makeQuestion(); wordIssues = scanGenerated(q, QUESTION_TEXT_FIELDS); }
+      // 结构或语义不合格则交给 llmJson 重试一次，仍不合格按出题失败处理。
+      const normalize = (q) => {
+        if (!q || typeof q !== 'object' || typeof q.stem !== 'string' || !q.stem.trim()) invalidOutput('题目缺少题干');
+        // 跨领域题必须说出「桥」是什么，且题干/解析/桥接说明里要真的出现关联知识点
+        const bridge = typeof q.bridge === 'string' ? q.bridge.trim().slice(0, 300) : '';
+        if (relatedNodes.length) {
+          if (bridge.length < 4) invalidOutput('跨领域题缺少桥接说明');
+          const body = `${q.stem}\n${typeof q.explanation === 'string' ? q.explanation : ''}\n${bridge}`;
+          for (const rn of relatedNodes) if (!mentionsNode(body, rn.name)) invalidOutput(`题干与解析没有真的提到「${rn.name}」`);
+        }
+        let type, options, answer;
+        if (wantOrder) {
+          if (q.type !== 'order') invalidOutput('要求排序题但返回了别的题型');
+          options = (Array.isArray(q.options) ? q.options : []).filter(o => typeof o === 'string' && o.trim()).map(o => o.trim().slice(0, 120)).slice(0, 6);
+          const steps = parseOrderAnswer(q.answer).slice(0, 6);
+          if (options.length < 3 || steps.length !== options.length) invalidOutput('排序题选项与步骤数不一致');
+          if (new Set(options).size !== options.length || steps.some(s => !options.includes(s))) invalidOutput('排序题步骤无法对应到选项');
+          type = 'order'; answer = JSON.stringify(steps);
+        } else {
+          type = q.type === 'judge' ? 'judge' : 'single';
+          const rawOptions = (Array.isArray(q.options) ? q.options : [])
+            .filter(o => typeof o === 'string' && o.trim()).slice(0, 6)
+            .map(o => o.trim().slice(0, 300));
+          options = type === 'judge' ? ['正确', '错误'] : [...new Set(rawOptions)];
+          answer = typeof q.answer === 'string' ? q.answer.trim().slice(0, 300) : '';
+          if (options.length < 2 || !answer) invalidOutput('选项或答案缺失');
+          if (type === 'judge' && !['正确', '错误', 'A', 'B'].includes(answer)) invalidOutput('判断题答案不规范');
+          // 答案必须能定位到某个选项，否则这道题永远判错；这类脏数据宁可不落库
+          if (answerIndex(answer, options, true) < 0) invalidOutput('答案不在选项里');
+        }
+        return { q, type, options, answer, bridge };
+      };
+      const makeQuestion = async () => {
+        const raw = await llmJson([{ role: 'user', content: prompt }], {
+          validate: (d) => normalize(d),
+          retryHint: '上一次输出不能用作题目。严格按要求的 JSON 结构重写：答案必须是某个选项的原文，跨领域题要真的提到关联知识点。',
+        });
+        return normalize(raw);
+      };
+      let norm = await makeQuestion();
+      let wordIssues = scanGenerated(norm.q, QUESTION_TEXT_FIELDS);
+      if (wordIssues.length) { norm = await makeQuestion(); wordIssues = scanGenerated(norm.q, QUESTION_TEXT_FIELDS); }
       if (wordIssues.length) console.warn('[qingwen] 题目文案护栏两轮未通过，仍保留该题', wordIssues[0]?.field);
-      // 模型输出不可信：结构、数量、长度都要校验后再落库
-      if (!q || typeof q !== 'object' || typeof q.stem !== 'string' || !q.stem.trim()) throw new Error('invalid question');
-      // 跨领域题必须说出「桥」是什么，且题干/解析/桥接说明里要真的出现关联知识点
-      const bridge = typeof q.bridge === 'string' ? q.bridge.trim().slice(0, 300) : '';
-      if (relatedNodes.length) {
-        if (bridge.length < 4) throw new Error('missing bridge');
-        const body = `${q.stem}\n${typeof q.explanation === 'string' ? q.explanation : ''}\n${bridge}`;
-        for (const rn of relatedNodes) if (!mentionsNode(body, rn.name)) throw new Error('bridge not grounded');
-      }
-      let type, options, answer;
-      if (wantOrder) {
-        if (q.type !== 'order') throw new Error('not an order question');
-        options = (Array.isArray(q.options) ? q.options : []).filter(o => typeof o === 'string' && o.trim()).map(o => o.trim().slice(0, 120)).slice(0, 6);
-        const steps = parseOrderAnswer(q.answer).slice(0, 6);
-        if (options.length < 3 || steps.length !== options.length) throw new Error('invalid order steps');
-        if (new Set(options).size !== options.length || steps.some(s => !options.includes(s))) throw new Error('order mismatch');
-        type = 'order'; answer = JSON.stringify(steps);
-      } else {
-        type = q.type === 'judge' ? 'judge' : 'single';
-        const rawOptions = (Array.isArray(q.options) ? q.options : [])
-          .filter(o => typeof o === 'string' && o.trim()).slice(0, 6)
-          .map(o => o.trim().slice(0, 300));
-        options = type === 'judge' ? ['正确', '错误'] : [...new Set(rawOptions)];
-        answer = typeof q.answer === 'string' ? q.answer.trim().slice(0, 300) : '';
-        if (options.length < 2 || !answer) throw new Error('invalid options or answer');
-        if (type === 'judge' && !['正确', '错误', 'A', 'B'].includes(answer)) throw new Error('invalid judge answer');
-        // 答案必须能定位到某个选项，否则这道题永远判错；这类脏数据宁可不落库
-        if (answerIndex(answer, options, true) < 0) throw new Error('answer not in options');
-      }
+      const { q, type, options, answer, bridge } = norm;
       // 出题自动生成：生成后自动润色文字，判题信息由 applyPolishedText 按下标回填。
       // 润色失败回退原文，保证出题本身不会因为文字润色而失败。
       const forPolish = { type, stem: q.stem, options, answer, explanation: q.explanation, bridge };
@@ -2078,8 +2154,10 @@ routes['POST /api/attempts'] = async (req, res) => {
   let explanation = '', followups = [];
   if (modelAvailable()) {
     try {
-      const content = await llmChat([{ role: 'user', content: promptExplain(q, answerGiven, isCorrect, theory || '') }], { json: true });
-      const parsed = JSON.parse(content);
+      const parsed = await llmJson([{ role: 'user', content: promptExplain(q, answerGiven, isCorrect, theory || '') }], {
+        tries: 1, // 讲解有兜底文案，不值得为一次重试多等一个模型往返
+        validate: (x) => { if (!x || typeof x !== 'object') invalidOutput('讲解输出不是对象'); },
+      });
       if (parsed && typeof parsed === 'object') {
         if (typeof parsed.explanation === 'string') explanation = parsed.explanation.slice(0, 4000);
         if (Array.isArray(parsed.followups)) followups = parsed.followups.filter(x => typeof x === 'string').slice(0, 3).map(x => x.slice(0, 200));
@@ -2479,11 +2557,14 @@ routes['POST /api/materials/image'] = async (req, res) => {
   if (!modelAvailable()) return json(res, 500, { error: '模型未配置：请先在设置页填写模型配置' });
   let data;
   try {
-    const content = await llmChat([{ role: 'user', content: [
+    data = await llmJson([{ role: 'user', content: [
       { type: 'text', text: promptImageDescribe(text(b.hint, 400)) },
       { type: 'image_url', image_url: { url: dataUri } },
-    ] }], { json: true, model: 'fast' });
-    data = JSON.parse(content);
+    ] }], {
+      opts: { model: 'fast' },
+      tries: 1, // 视觉调用贵，结构不对直接交给下面的 502，不重复烧钱
+      validate: (x) => { if (!x || typeof x !== 'object' || typeof x.description !== 'string' || !x.description.trim()) invalidOutput('缺少图片描述'); },
+    });
   } catch {
     return json(res, 502, { error: '图片描述失败：当前模型可能不支持视觉输入，或输出不可用' });
   }
@@ -2541,8 +2622,10 @@ routes['POST /api/materials/:id/summary'] = async (req, res, m) => {
   if (!modelAvailable()) return json(res, 500, { error: '模型未配置：请先在设置页填写模型配置' });
   let summary;
   try {
-    const content = await llmChat([{ role: 'user', content: promptMaterialSummarize(material.title, chunks) }], { json: true, model: 'fast' });
-    const d = JSON.parse(content);
+    const d = await llmJson([{ role: 'user', content: promptMaterialSummarize(material.title, chunks) }], {
+      opts: { model: 'fast' },
+      validate: (x) => { if (!x || typeof x !== 'object' || (typeof x.one_line !== 'string' && !Array.isArray(x.points))) invalidOutput('摘要结构不完整'); },
+    });
     summary = {
       one_line: typeof d.one_line === 'string' ? d.one_line.slice(0, 300) : '',
       points: (Array.isArray(d.points) ? d.points : []).filter(x => typeof x === 'string').slice(0, 10).map(x => x.slice(0, 120)),
@@ -2564,7 +2647,9 @@ routes['POST /api/materials/:id/build'] = async (req, res, m) => {
   const levelDesc = text(b.level, 200) || '没学过';
   let data;
   try {
-    data = JSON.parse(await llmChat([{ role: 'user', content: promptMaterialList(material.title, chunks, levelDesc) }], { json: true }));
+    data = await llmJson([{ role: 'user', content: promptMaterialList(material.title, chunks, levelDesc) }], {
+      validate: (x) => { if (!x || typeof x !== 'object' || !Array.isArray(x.facets)) invalidOutput('拆解结果缺少 facets'); },
+    });
   } catch {
     return json(res, 502, { error: '拆解失败：模型输出不可用，请重试' });
   }
@@ -2642,8 +2727,8 @@ routes['POST /api/materials/:id/questions'] = async (req, res, m) => {
       const prompt = wantOrder
         ? promptMakeOrderQuestion(node.name, node.cognitive_level, difficulty, interests, picked)
         : promptMaterialQuestion(node.name, node.cognitive_level, difficulty, picked, interests, framingFor(difficulty, framingCount + i));
-      const content = await llmChat([{ role: 'user', content: prompt }], { json: true });
-      const q = JSON.parse(content);
+      // 批量出题，单道失败跳过即可，不回炉重试（否则一轮变两轮）
+      const q = parseModelJson(await llmChat([{ role: 'user', content: prompt }], { json: true }));
       if (!q || typeof q.stem !== 'string' || !q.stem.trim()) throw new Error('invalid stem');
       let type, options, answer;
       if (wantOrder) {
@@ -2700,7 +2785,10 @@ routes['POST /api/materials/verify'] = async (req, res) => {
   if (!sources.length) return json(res, 200, { claim, summary: '资料里没有可用片段，无法核验。', items: [], covered: false });
   let parsed;
   try {
-    parsed = JSON.parse(await llmChat([{ role: 'user', content: promptCrossVerify(claim, blocks.join('\n\n---\n\n')) }], { json: true, model: 'fast' }));
+    parsed = await llmJson([{ role: 'user', content: promptCrossVerify(claim, blocks.join('\n\n---\n\n')) }], {
+      opts: { model: 'fast' },
+      validate: (x) => { if (!x || typeof x !== 'object' || !Array.isArray(x.items)) invalidOutput('核验结果缺少 items'); },
+    });
   } catch { return json(res, 502, { error: '核验失败：模型输出不可用，请重试' }); }
   const items = [];
   for (const it of (Array.isArray(parsed?.items) ? parsed.items : []).slice(0, 8)) {
@@ -2784,7 +2872,10 @@ routes['POST /api/path/cards/:id'] = async (req, res, m) => {
   let fallback = true;
   if (modelAvailable()) {
     try {
-      const out = JSON.parse(await llmChat([{ role: 'user', content: promptPathCards(d.name, ctx.nodes, ctx.summary) }], { json: true, model: 'fast' }));
+      const out = await llmJson([{ role: 'user', content: promptPathCards(d.name, ctx.nodes, ctx.summary) }], {
+        opts: { model: 'fast' },
+        validate: (x) => { if (!x || typeof x !== 'object' || !Array.isArray(x.cards)) invalidOutput('诊断卡缺少 cards'); },
+      });
       const raw = Array.isArray(out?.cards) ? out.cards : [];
       const cleaned = PATH_DIMENSIONS.map((dim, i) => {
         const r = raw.find(x => Number(x?.idx) === i + 1) || {};
@@ -2928,7 +3019,8 @@ routes['POST /api/memory-cards/generate'] = async (req, res) => {
     const chunks = material ? db.prepare('SELECT * FROM material_chunk WHERE material_id = ? ORDER BY idx').all(material.id) : [];
     const picked = chunks.length ? retrieveChunks(chunks, node.name, 4) : [];
     try {
-      const d = JSON.parse(await llmChat([{ role: 'user', content: promptMemoryCard(node.name, picked) }], { json: true, model: 'fast' }));
+      // 批量生成，单条失败不回炉重试（否则一轮变两轮），只要求能解析出 JSON
+      const d = parseModelJson(await llmChat([{ role: 'user', content: promptMemoryCard(node.name, picked) }], { json: true, model: 'fast' }));
       const room = text(d.room, 80).trim(), hook = text(d.hook, 120).trim(), cue = text(d.cue, 160).trim();
       let answer = text(d.answer, 400).trim();
       if (!room || !cue || !answer) continue;

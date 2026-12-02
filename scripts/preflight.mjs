@@ -219,6 +219,17 @@ function checkRequestGuard() {
   else add('PASS', 'C11', '前端异步请求统一走守卫');
 }
 
+// ---------- C12 模型输出必须走统一校验层 ----------
+function checkModelOutput() {
+  const src = read('server/server.mjs');
+  const bad = src.split('\n')
+    .map((l, i) => ({ l, i: i + 1 }))
+    .filter(({ l }) => /JSON\.parse\(\s*(await\s+llmChat|content\s*\))/.test(l))
+    .map(({ i }) => `L${i}`);
+  if (bad.length) add('FAIL', 'C12', '模型输出要过 llmJson', `${bad.join(', ')} 直接 JSON.parse；会丢掉结构校验与重试`);
+  else add('PASS', 'C12', '模型输出统一走 llmJson');
+}
+
 // ---------- C8 回归测试 ----------
 function checkTests() {
   if (!FULL) return add('SKIP', 'C8', '未跑回归测试', '加 --full 运行全部 server/*-test.mjs');
@@ -246,6 +257,7 @@ checkSilentCatch();
 checkDeployReady();
 checkIdParams();
 checkRequestGuard();
+checkModelOutput();
 checkTests();
 
 const width = Math.max(...results.map((r) => r.title.length));

@@ -6,7 +6,7 @@
 ## 命令
 - 后端：`cd server && PORT=3000 node server.mjs`（依赖 Node 24 内置 `node:sqlite`；本机 Node 22，线上 node:24-alpine，以线上为准）
 - 前端：`cd web && npm install && npm run dev`；`npm run build` 产出 `web/dist/`（被 .gitignore 忽略，不进 Git），由后端同进程托管
-- 测试（临时库 + 模拟模型，不影响线上）：`server/*-test.mjs`，共 17 套，`--full` 会全部跑
+- 测试（临时库 + 模拟模型，不影响线上）：`server/*-test.mjs`，共 18 套，`--full` 会全部跑
 - 门禁：`node scripts/preflight.mjs`（秒级）；`--full` 追加全部回归；`--bump YYYY-MM-DD.N` 同步版本水印
 - 部署验收：`node verify.js <URL> web/dist`（唯一验收标准，看「线上 HTML 引用的资源是否真实可访问」）
 - 一次性文章导入：`QW_TOKEN=<token> node server/seed-article.mjs <站点URL> <资料.md> [领域名]`；令牌也可由 `QW_DB=<只读库副本>` 从 setting 表读取
@@ -38,10 +38,11 @@
 | C5 | 改了后端必须升水印 | 同上 |
 | C6 | `dist` 引用的 assets 必须存在，且不比源码旧 | 12-02 白屏（引用了已删除的旧 JS） |
 | C7 | 没有空 catch | 静默失败类 |
-| C8 | 17 套回归全绿 | 每次改动 |
+| C8 | 18 套回归全绿 | 每次改动 |
 | C9 | 部署前工作区干净、提交已推送（`--deploy` 才检查） | 11-27 本地没提交就部署，用户「改完仍一样」 |
 | C10 | ID 参数不许用钳制的 `intIn` | intIn 钳制类 Bug 复发 3 次 |
 | C11 | 前端异步不许手写序号，统一走 `useRequestGuard` | 竞态复发 2 次（11-27、12-02） |
+| C12 | 模型输出不许直接 `JSON.parse`，必须走 `llmJson` | 模型输出不可信类 5 次 |
 
 ## 部署（固定串，禁止临场发挥）
 1. 先提交并推送：**部署的必须是已入库的代码**，工作区脏或本地提交没推上去，NAS 拉到的就是旧代码
@@ -57,7 +58,7 @@
 - 异步请求统一用 `web/src/hooks/useRequestGuard.js`：`guard.run()` 处理「旧响应覆盖新状态」，`{ single: true }` 处理连点，切题时 `guard.invalidate()`。不要再手写 `useRef(0)` 记序号（竞态已复发 2 次），门禁 C11 会拦
 - 出题/理论卡/挑战凡是「查缓存 → 调模型 → 写库」的段落，整体包 `withNodeLock()`
 - 新增表必须在 `purgeNodes()` 和两处节点删除里补清理，否则孤儿数据累积
-- 模型输出一律当不可信：润色后答案按下标回填、选项数不变；桥接题必须校验真的提到关联知识点；理论卡 `[n]` 必须在召回 idx 集合内
+- 模型输出一律当不可信：走 `llmJson(messages, { validate })`，它负责容错解析（含 ```json 包裹）、结构+语义校验、失败重试一次。校验里用 `invalidOutput()` 报错才会重试；网络/鉴权错误不重试。不要在新代码里直接 `JSON.parse(await llmChat(...))`
 - 同一事实不要两处计算：统计口径（本节点 vs 本领域）、掌握度（证据 vs 直接改）都踩过
 - NAS 用 fnOS profile `home`；Git Bash 传 `/vol2/...` 报 Unsupported path，用 PowerShell 调 `fnos-cli.cmd`
 - 线上 DB 下载链接会被脱敏；需要 token 时在 NAS 内起临时 node 容器挂载目录读取，用完删容器与临时文件
