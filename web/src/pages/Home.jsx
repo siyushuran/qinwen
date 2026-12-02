@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { api, fmtTime, toast } from '../api.js';
+import { api, toast } from '../api.js';
 import { navigate } from '../App.jsx';
 
 export default function Home() {
@@ -62,9 +62,13 @@ export default function Home() {
                 <div className="grow">
                   <div className="row" style={{ gap: 8 }}>
                     <strong>{d.name}</strong>
-                    {d.due_count > 0 && <span className="chip on" style={{ padding: '2px 10px', fontSize: '.75em' }}>待复习 {d.due_count}</span>}
                   </div>
-                  <div className="muted small">{fmtTime(d.created_at)}创建 · 点击开始练习</div>
+                  <div className="muted small">
+                    {d.node_count ?? 0} 知识点
+                    {d.due_count > 0 && <> · 待复习 {d.due_count}</>}
+                    {' · '}今日建议约 {d.suggested_minutes ?? 5} 分钟
+                    <span title="粗估：到期复习按每题半分钟、新题按每题一分钟，只算做题时间，不含看理论卡和解析">（粗估）</span>
+                  </div>
                 </div>
                 <button className="btn ghost sm" onClick={(e) => { e.stopPropagation(); navigate(`/map/${d.id}`); }}>地图</button>
                 <button className="btn ghost sm" onClick={(e) => { e.stopPropagation(); remove(d.id, d.name); }}>删除</button>

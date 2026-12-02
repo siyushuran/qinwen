@@ -1173,8 +1173,9 @@ const routes = {};
 // 健康检查
 routes['GET /api/health'] = (req, res) => json(res, 200, {
   ok: true, model_configured: modelAvailable(), time: now(),
-  build: '2026-12-02.1', advice_version: 2, polish_version: 2,
+  build: '2026-12-02.2', advice_version: 2, polish_version: 2,
   theory_version: 2, mastery_version: 2, interleave_version: 2, challenge_version: 2,
+  home_version: 1,
 });
 
 // 鉴权
@@ -1271,7 +1272,11 @@ routes['GET /api/domains'] = (req, res) => {
   const rows = db.prepare('SELECT * FROM domain ORDER BY id DESC').all();
   const out = rows.map(d => {
     const due = db.prepare('SELECT COUNT(*) AS n FROM review_slot WHERE due_at <= ? AND node_id IN (SELECT id FROM node WHERE domain_id = ?)').get(now(), d.id);
-    return { ...d, due_count: due.n };
+    const nodes = db.prepare("SELECT COUNT(*) AS n FROM node WHERE domain_id = ? AND status = 'active' AND parent_id IS NOT NULL").get(d.id);
+    // 今日建议投入 = 到期复习 + 5 道新题。复习按每题 0.5 分钟、新题按 1 分钟粗估。
+    // 这是"今天建议花多久"，不是"全部学完要多久"，也不含看理论卡/解析的时间。
+    const suggestedMinutes = Math.ceil(due.n * 0.5 + 5);
+    return { ...d, due_count: due.n, node_count: nodes.n, suggested_minutes: suggestedMinutes };
   });
   json(res, 200, { domains: out });
 };
