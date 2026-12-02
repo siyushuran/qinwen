@@ -70,6 +70,9 @@ async function run() {
     // 缺省仍然合法：不带筛选参数要能正常返回，不能被误判成 0 号实体
     const noFilter = await call('/api/questions?limit=1');
     assert(noFilter.status === 200, `M2b 省略 ID 参数应正常，实际 ${noFilter.status}`);
+    // exclude_id=0 是「不排除」的哨兵值，必须 200（前端未选主节点时会发它）
+    const zeroExclude = await call('/api/nodes/candidates?exclude_id=0');
+    assert(zeroExclude.status === 200, `M2c candidates?exclude_id=0 应 200，实际 ${zeroExclude.status}`);
 
     // M3：理论卡并发只生成一次
     const before = theoryCalls;

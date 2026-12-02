@@ -1393,7 +1393,7 @@ const routes = {};
 // 健康检查
 routes['GET /api/health'] = (req, res) => json(res, 200, {
   ok: true, model_configured: modelAvailable(), time: now(),
-  build: '2026-12-02.8', advice_version: 2, polish_version: 2,
+  build: '2026-12-02.9', advice_version: 2, polish_version: 2,
   theory_version: 2, mastery_version: 2, interleave_version: 2, challenge_version: 2,
   home_version: 1, path_version: 1,
 });
@@ -1582,7 +1582,9 @@ routes['POST /api/domains/:id/build'] = async (req, res, m) => {
 routes['GET /api/nodes/candidates'] = (req, res) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
   const params = new URL(req.url, 'http://localhost').searchParams;
-  const excludeId = idIn(params.get('exclude_id'));
+  // exclude_id=0 是「不排除任何节点」的哨兵值（SQL 里 ? = 0 即恒真），其余值仍必须正整数
+  const excludeRaw = params.get('exclude_id');
+  const excludeId = excludeRaw === null || excludeRaw === '' || excludeRaw === '0' ? 0 : positiveId(excludeRaw);
   const kw = text(params.get('q'), 40).toLowerCase();
   const rows = db.prepare(`SELECT n.id, n.name, n.domain_id, n.parent_id, n.cognitive_level, n.mastery,
       d.name AS domain_name, p.name AS parent_name

@@ -165,7 +165,9 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
 
   const loadCandidates = async (primaryId) => {
     try {
-      const r = await api(`/api/nodes/candidates?exclude_id=${primaryId || 0}`);
+      // 没有主节点时就不带 exclude_id：0 不是合法 ID，不能被当成「排除 0 号」
+      const qs = Number(primaryId) > 0 ? `?exclude_id=${primaryId}` : '';
+      const r = await api(`/api/nodes/candidates${qs}`);
       setCrossCandidates(r.nodes || []);
     } catch (e) { toast(e.message, 'err'); }
   };
