@@ -1,40 +1,67 @@
 # 轻问练（qingwen-practice）项目约定
 
+> 这些规则不是备忘，是门禁。每条都对应一次真实事故，见 `outputs/retrospective-2026-12-02.md`。
+> 提交前跑 `node scripts/preflight.mjs --full`，部署后跑 `node verify.js <URL> web/dist`。两项都过才算完。
+
 ## 命令
 - 后端：`cd server && PORT=3000 node server.mjs`（依赖 Node 24 内置 `node:sqlite`；本机 Node 22，线上 node:24-alpine，以线上为准）
-- 前端：`cd web && npm install && npm run dev`；`npm run build` 产出 `web/dist/`（被 .gitignore 忽略，不进 Git），由后端同进程托管；部署需手动上传新 assets 并删除旧哈希文件
-- 测试（临时库 + 模拟模型，不影响线上）：`node server/smoke-test.mjs`、`node server/bank-import-test.mjs`、`node server/material-test.mjs`、`node server/highlight-test.mjs`、`node server/phase2-test.mjs`、`node server/difficulty-test.mjs`、`node server/adaptive-test.mjs`
-- 部署校验：`node verify.js <URL> <web/dist路径> <结果路径>`，从 dist/index.html 动态发现资源
+- 前端：`cd web && npm install && npm run dev`；`npm run build` 产出 `web/dist/`（被 .gitignore 忽略，不进 Git），由后端同进程托管
+- 测试（临时库 + 模拟模型，不影响线上）：`server/*-test.mjs`，共 17 套，`--full` 会全部跑
+- 门禁：`node scripts/preflight.mjs`（秒级）；`--full` 追加全部回归；`--bump YYYY-MM-DD.N` 同步版本水印
+- 部署验收：`node verify.js <URL> web/dist`（唯一验收标准，看「线上 HTML 引用的资源是否真实可访问」）
 - 一次性文章导入：`QW_TOKEN=<token> node server/seed-article.mjs <站点URL> <资料.md> [领域名]`；令牌也可由 `QW_DB=<只读库副本>` 从 setting 表读取
 
 ## 架构
-- 单进程 Node：API + SSE + OpenAI 兼容模型抽象 + SQLite 单文件 + 静态托管 `web/dist`
+- 单进程 Node：API + SSE + OpenAI 兼容模型抽象 + SQLite 单文件 + 静态托管 `web/dist`；SPA 兜底会把未知路径返回 index.html
 - 数据：`server/data/qingwen.db`（WAL）；`material`/`material_chunk` 存文章快照与切块；`question`/`chat_turn`/`highlight` 带 `material_id`，题目与划线另有 `chunk_id`
 - 资料流：粘贴 Markdown 或图片 data URL → 标题切块（约 1200 字）→ 摘要/清单/出题/SSE 问答；中文双字词 + 英文词关键词召回，不引向量库；回答强制带引用编号，争议按「文章称」
-- 记忆卡：`memory_card` 按 node_id 唯一缓存「房间/意象/线索/答案」，自评写回 `review_slot`；交叉核验不建表，只做跨资料召回 + 逐条引用校验
-- 排序题：`type='order'`，answer 与提交值均为选项原文的 JSON 有序数组；前端点选排序，顺序全对才算对
+- 记忆卡：`memory_card` 按 node_id 唯一缓存；复习与作答共用证据账本
+- 排序题：`type='order'`，answer 与提交值均为选项原文的 JSON 有序数组
 - 题库导入幂等靠 `source_key` 前缀，默认 `munger-kb://`；其他来源显式传 `domain_name`/`domain_key`/`source_key_prefix`/`domain_source`
-- 自适应难度：`/api/difficulty/advice` 直接查 `attempt`+`question`，前 3 题定档、同档连对升/连错降、否则近 10 题正确率；前端 `qw_auto_difficulty` 控制自动，手动点档位会关闭
-- 学情：`/api/stats` 的 `weak_nodes` 按知识点聚合（≥2 次作答），`/api/review` 按逾期 + 薄弱度 + 近 7 天错次排序，均不新增表
-- 跨领域题：`question.related_node_ids`（JSON 数组）/`bridge_type`/`bridge`；缓存按主节点+难度+关联组合+桥接方式隔离；主节点独占记账，关联节点只进题干与解析
+- 自适应难度：`/api/difficulty/advice` 查 `attempt`+`question`，前 3 题定档、同档连对升/连错降、本知识点样本不足时回退领域累计
+- 学情：`/api/stats` 的 `weak_nodes` 按知识点聚合；`/api/review` 按逾期 + 薄弱度 + 近 7 天错次排序
+- 跨领域题：`question.related_node_ids`/`bridge_type`/`bridge`；缓存按主节点+难度+关联组合+桥接方式隔离；主节点独占记账
+- 学习路径子模板：`/path/:id`，`domain.path_enabled` 开关，`diagnosis_card`/`diagnosis_mark`/`artifact` 三张表独立，不写 mastery
 
-## Things That Will Bite You
-- `/api/chat` 只接受 `question_id`；资料问答必须走 `POST /api/materials/:id/chat`
-- 排序题的 answer 不能塞进 `answerIndex()`；缓存题按 type 分流，避免「出排序题」拿到旧单选题
-- 交叉核验的 `quote` 必须逐字命中召回片段、`material_id/idx` 必须来自真实片段，否则整条丢弃；`article_claim` 自动加「文章称」
-- 图片只收 data URL（PNG/JPEG/WebP/GIF、3MB 内），原图存 `DATA_DIR/uploads/` 经 `/uploads/<hash>.<ext>` 托管；模型不支持 vision 时明确报 502，不编造描述
-- 出题接口不下发 `answer`/`explanation`，提交作答后才返回 `correct_index`
-- 难度建议的连对/连错必须在**同一难度档**内累计，跨档不接续；`/api/review` 返回的是 `nd.*`，节点主键字段是 `id` 不是 `node_id`
-- 跨领域题必须校验题干/解析/桥接点真的提到关联知识点，否则模型会生成"两张皮"的伪迁移题；排序题不支持跨领域，返回 400
-- 可选整数查询参数不要用带默认值的 `intIn()` 钳制（曾把缺失的 `domain_id` 钳成 1，划线全被过滤）
-- 模型 Base URL 仅公网 HTTPS（回环 HTTP 例外），拒绝内网/元数据地址与跳转；API Key 不写进代码、文档或输出
-- NAS 用 fnOS profile `home`：`file upload` 第一参数是远端目录，覆盖必须 `--overwrite replace`（`rename` 会留 `_1` 副本）；Git Bash 传 `/vol2/...` 报 Unsupported path，改用 PowerShell 调 `fnos-cli.cmd`
-- 线上 DB 下载链接会被脱敏，拿不到文件；需要 token 时在 NAS 内起临时 node 容器挂载目录读取，用完删除容器与临时结果文件
-- 改库前先停容器并备份 `qingwen.db` + `-wal` + `-shm` 到 `backup/`；`web/dist` 文件名带哈希，替换后清掉旧 assets
-- 本机 `git push` 偶发 `schannel: failed to receive handshake`；改用 `git -c http.sslBackend=openssl push origin main` 可成功
-- `SEED_RESULT_FILE` 只写非敏感结果到静态目录供临时验证，验证后必须删除
+## 三条不变式
+1. **单一写入口**：`node.mastery` 只能在 `updateMasteryEvidence()` 内落库。任何新功能（复习、挑战、诊断、产物）都不许自己 `UPDATE node SET mastery`，否则两条路径互相覆盖（H1 事故）。同理，等级只看 `mastery_evidence`，不要另建一套计数。
+2. **契约先对齐再写**：路由参数用路径参数 `:id` 不用 query；`is_correct` 是 0/1 不是 boolean；`/api/review` 返回 `nd.*` 且主键字段是 `id`；`/api/chat` 只收 `question_id`。新增接口前先看相邻路由怎么写的，别凭直觉。
+3. **失败必须可见**：禁止空 `catch`；禁止用 `disabled` 静默卡住用户；禁止把 HTTP 200 当成功（SPA 兜底会把 404 变成 200 + HTML）。等模型的按钮点击瞬间必须给反馈。
+
+## 门禁表（`scripts/preflight.mjs` 自动检查）
+| 编号 | 检查 | 拦的是哪次事故 |
+|---|---|---|
+| C1 | 行尾统一 LF | 12-02 用 python 写源码，CRLF 导致 3647 行整文件 diff |
+| C2 | 禁止整文件重写式 diff（忽略空白后真改动 <30% 且 >200 行） | 同上，review 时读不出真实改动 |
+| C3 | `UPDATE node SET mastery` 只能出现 1 次 | 12-02 H1 记忆卡复习与作答两套账 |
+| C4 | `server.mjs` 的 build 与 `web/index.html` 的 qw-build 必须一致 | 11-27「改完仍一样」，无法自证线上版本 |
+| C5 | 改了后端必须升水印 | 同上 |
+| C6 | `dist` 引用的 assets 必须存在，且不比源码旧 | 12-02 白屏（引用了已删除的旧 JS） |
+| C7 | 没有空 catch | 静默失败类 |
+| C8 | 17 套回归全绿 | 每次改动 |
+
+## 部署（固定串，禁止临场发挥）
+1. `node scripts/preflight.mjs --bump YYYY-MM-DD.N` → `cd web && npm run build` → `node scripts/preflight.mjs --full`
+2. 备份 DB 三件套到 `backup/<原因>-<日期>/`（先停容器）
+3. fnOS 上传：路径用 `//vol2/1000/...` 双斜杠；**必须 `--overwrite replace`**，`rename` 会留 `_1` 副本且旧文件不覆盖
+4. 删掉旧哈希 assets（`index.html` 已不引用的）
+5. `docker restart qingwen-practice`
+6. `node verify.js https://qw.icge.top:1487 web/dist` —— 通过才算发完；只看 `curl` 200 或 health 不算
+
+## 已知坑（门禁没覆盖的部分，靠自觉）
+- 可选整数查询参数不要用带默认值的 `intIn()`（会把缺失值钳成下限、把 -1 钳成 1）。已出现 3 次：11-25 划线全被过滤、12-01 批量润色参数、12-02 负数 domain_id。查询参数用局部 `qi()`，ID 用 `positiveId()`
+- 异步请求回来必须比序号（`adviceSeqRef` / `theorySeqRef` 模式），切题时递增让在途响应作废；按钮加 in-flight 保护防连点。竞态已复发 2 次
+- 出题/理论卡/挑战凡是「查缓存 → 调模型 → 写库」的段落，整体包 `withNodeLock()`
+- 新增表必须在 `purgeNodes()` 和两处节点删除里补清理，否则孤儿数据累积
+- 模型输出一律当不可信：润色后答案按下标回填、选项数不变；桥接题必须校验真的提到关联知识点；理论卡 `[n]` 必须在召回 idx 集合内
+- 同一事实不要两处计算：统计口径（本节点 vs 本领域）、掌握度（证据 vs 直接改）都踩过
+- NAS 用 fnOS profile `home`；Git Bash 传 `/vol2/...` 报 Unsupported path，用 PowerShell 调 `fnos-cli.cmd`
+- 线上 DB 下载链接会被脱敏；需要 token 时在 NAS 内起临时 node 容器挂载目录读取，用完删容器与临时文件
+- 本机 `git push` 偶发 `schannel: failed to receive handshake`；用 `git -c http.sslBackend=openssl push origin main`
+- `SEED_RESULT_FILE` 只写非敏感结果到静态目录，验证后必须删除
 
 ## Don't
-- 不要把「黎曼猜想已攻克」等文章声明当事实出题；统一 `article_claim / 待核实`
+- 不要把文章里的时效性声明当事实出题；统一 `article_claim / 待核实`
 - 不要直接改线上 SQLite；不要暴露宿主 18321 端口（对外只用 `https://qw.icge.top:1487`）
-- 不要跳过 `material-test.mjs` 就改资料接口；不要把 `curl -k` 的 200 当部署完成证明，须核对资源哈希
+- 不要跳过对应测试就改接口；不要用 python 批量读写源码（行尾会被改写），改用编辑工具
+- 不要把内部概念（诊断维度、判级、掌握度、提示词规范）写进用户界面文案

@@ -1,0 +1,201 @@
+#!/usr/bin/env node
+/**
+ * 提交前门禁：把复盘里反复踩过的坑变成可执行检查。
+ *
+ *   node scripts/preflight.mjs            # 常规检查（秒级）
+ *   node scripts/preflight.mjs --full     # 追加全部回归测试
+ *   node scripts/preflight.mjs --bump 2026-12-03.1   # 同步版本水印后退出
+ *
+ * 退出码：0 全部通过（允许 WARN）；1 有 FAIL。
+ * 每条检查都对应一次真实事故，见 AGENTS.md「门禁表」。
+ */
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const args = process.argv.slice(2);
+const FULL = args.includes('--full');
+const bumpAt = args.indexOf('--bump');
+
+const results = [];
+const add = (level, id, title, detail = '') => results.push({ level, id, title, detail });
+const git = (a) => execFileSync('git', a, { cwd: ROOT, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
+
+const TEXT_EXT = new Set(['.mjs', '.js', '.jsx', '.css', '.md', '.json', '.html', '.yml', '.yaml']);
+const SKIP_DIR = /(^|\/)(node_modules|dist|data|__pycache__|\.git)(\/|$)/;
+
+/** 版本水印：server 的 build 与 web/index.html 的 meta 必须一致，否则线上无法自证跑的是哪版 */
+function readServerBuild() {
+  const m = read('server/server.mjs').match(/build:\s*'([^']+)'/);
+  return m ? m[1] : null;
+}
+function readHtmlBuild(file) {
+  const m = read(file).match(/name="qw-build"\s+content="([^"]+)"/);
+  return m ? m[1] : null;
+}
+
+// ---------- --bump：一个命令同步两处水印，杜绝手工改一处漏一处 ----------
+if (bumpAt !== -1) {
+  const v = args[bumpAt + 1];
+  if (!v || !/^\d{4}-\d{2}-\d{2}\.\d+$/.test(v)) {
+    console.error('用法: node scripts/preflight.mjs --bump 2026-12-03.1');
+    process.exit(1);
+  }
+  const srvPath = path.join(ROOT, 'server/server.mjs');
+  const htmlPath = path.join(ROOT, 'web/index.html');
+  const srv = fs.readFileSync(srvPath, 'utf8').replace(/build:\s*'[^']+'/, `build: '${v}'`);
+  const html = fs.readFileSync(htmlPath, 'utf8').replace(/(name="qw-build"\s+content=")[^"]+(")/, `$1${v}$2`);
+  fs.writeFileSync(srvPath, srv);
+  fs.writeFileSync(htmlPath, html);
+  console.log(`已把版本水印同步为 ${v}（server.mjs + web/index.html）`);
+  console.log('下一步：cd web && npm run build，否则 dist 里还是旧水印');
+  process.exit(0);
+}
+
+// ---------- C1 行尾一致：python 写过一次源码，整文件 diff 3647 行 ----------
+function checkLineEndings() {
+  const offenders = [];
+  const files = git(['ls-files']).split('\n').filter(Boolean);
+  for (const f of files) {
+    if (SKIP_DIR.test(f) || !TEXT_EXT.has(path.extname(f))) continue;
+    let buf;
+    try { buf = fs.readFileSync(path.join(ROOT, f)); } catch { continue; }
+    if (buf.includes('\r\n')) offenders.push(f);
+  }
+  if (offenders.length) {
+    add('FAIL', 'C1', '行尾必须是 LF', `${offenders.join(', ')} 含 CRLF；执行 git add --renormalize . 后重提交`);
+  } else add('PASS', 'C1', '行尾统一为 LF');
+}
+
+// ---------- C2 diff 噪声：忽略空白后真改动不足 30% 就判为整文件重写 ----------
+function checkDiffNoise() {
+  const parse = (out) => {
+    const map = new Map();
+    for (const line of out.split('\n')) {
+      const [a, d, f] = line.split('\t');
+      if (!f) continue;
+      map.set(f, (Number(a) || 0) + (Number(d) || 0));
+    }
+    return map;
+  };
+  const raw = parse(git(['diff', '--numstat', 'HEAD']));
+  const real = parse(git(['diff', '-w', '--numstat', 'HEAD']));
+  const bad = [];
+  for (const [f, n] of raw) {
+    if (n < 200) continue;
+    const r = real.get(f) || 0;
+    if (r < n * 0.3) bad.push(`${f}（原始 ${n} 行，实质 ${r} 行）`);
+  }
+  if (bad.length) {
+    add('FAIL', 'C2', '禁止整文件重写式 diff', `${bad.join('; ')}；多半是行尾或格式化被整体改写，先还原再改`);
+  } else add('PASS', 'C2', '改动粒度正常（无整文件噪声）');
+}
+
+// ---------- C3 单一写入口：掌握度只能由 updateMasteryEvidence 落库 ----------
+function checkSingleWriter() {
+  const src = read('server/server.mjs');
+  const writes = src.split('\n').filter((l) => /UPDATE node SET mastery/.test(l) && !/^\s*(\/\/|\*)/.test(l));
+  if (writes.length === 1) add('PASS', 'C3', '掌握度只有一个写入口');
+  else {
+    add('FAIL', 'C3', '掌握度写入口必须唯一',
+      `发现 ${writes.length} 处 UPDATE node SET mastery；只能留在 updateMasteryEvidence 内，否则两张账会互相覆盖（H1 事故）`);
+  }
+}
+
+// ---------- C4 版本水印一致：否则线上无法自证版本 ----------
+function checkBuildMarker() {
+  const srv = readServerBuild();
+  const html = readHtmlBuild('web/index.html');
+  if (!srv) return add('FAIL', 'C4', '未找到 server 的 build 水印', 'server.mjs 里应有 build: \'YYYY-MM-DD.N\'');
+  if (srv !== html) {
+    return add('FAIL', 'C4', '版本水印不一致', `server=${srv}，web/index.html=${html}；执行 --bump ${srv} 同步`);
+  }
+  add('PASS', 'C4', `版本水印一致（${srv}）`);
+}
+
+// ---------- C5 后端改了但水印没动：线上看不出是否生效（11-27「改完仍一样」） ----------
+function checkVersionBumped() {
+  const changed = git(['diff', '--name-only', 'HEAD', '--', 'server/server.mjs']).trim();
+  if (!changed) return add('PASS', 'C5', '后端未改动，无需升水印');
+  const diff = git(['diff', 'HEAD', '--', 'server/server.mjs']);
+  if (/^[+-](?![+-]).*build:\s*'/m.test(diff)) add('PASS', 'C5', '后端改动已升版本水印');
+  else add('WARN', 'C5', '后端改了但版本水印没变', '部署后无法判断线上是否真的换了代码，建议 --bump');
+}
+
+// ---------- C6 构建产物自洽：dist 引用的资源必须存在且不比源码旧 ----------
+function checkDistIntegrity() {
+  const distDir = path.join(ROOT, 'web/dist');
+  const htmlPath = path.join(distDir, 'index.html');
+  if (!fs.existsSync(htmlPath)) return add('WARN', 'C6', '没有构建产物', '需要前端验证时先 cd web && npm run build');
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  const refs = [...html.matchAll(/(?:src|href)="\.\/(assets\/[^"]+)"/g)].map((m) => m[1]);
+  if (!refs.length) return add('FAIL', 'C6', 'dist/index.html 没有引用任何 assets', '构建异常');
+  const missing = refs.filter((r) => !fs.existsSync(path.join(distDir, r)));
+  if (missing.length) return add('FAIL', 'C6', 'dist 引用了不存在的资源', `${missing.join(', ')}；重新构建`);
+
+  const distTime = fs.statSync(htmlPath).mtimeMs;
+  const srcs = [];
+  const walk = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (/\.(jsx?|css)$/.test(e.name)) srcs.push(p);
+    }
+  };
+  walk(path.join(ROOT, 'web/src'));
+  srcs.push(path.join(ROOT, 'web/index.html'));
+  const newest = Math.max(...srcs.map((p) => fs.statSync(p).mtimeMs));
+  if (newest > distTime) {
+    return add('WARN', 'C6', 'dist 落后于源码', '改了前端但没重新构建，部署会发旧界面');
+  }
+  add('PASS', 'C6', `dist 自洽（${refs.length} 个资源齐全）`);
+}
+
+// ---------- C7 静默失败：吞异常会让错误变成「看起来成功了」 ----------
+function checkSilentCatch() {
+  const src = read('server/server.mjs');
+  const hits = src.split('\n')
+    .map((l, i) => ({ l, i: i + 1 }))
+    .filter(({ l }) => /catch\s*(\([^)]*\))?\s*\{\s*\}/.test(l));
+  if (hits.length) add('WARN', 'C7', `有 ${hits.length} 处空 catch`, hits.slice(0, 5).map((h) => `L${h.i}`).join(', ') + '；确认不是关键路径');
+  else add('PASS', 'C7', '没有空 catch 吞异常');
+}
+
+// ---------- C8 回归测试 ----------
+function checkTests() {
+  if (!FULL) return add('SKIP', 'C8', '未跑回归测试', '加 --full 运行全部 server/*-test.mjs');
+  const dir = path.join(ROOT, 'server');
+  const tests = fs.readdirSync(dir).filter((f) => f.endsWith('-test.mjs')).sort();
+  const failed = [];
+  for (const t of tests) {
+    try {
+      execFileSync(process.execPath, [path.join(dir, t)], { cwd: ROOT, stdio: 'pipe', timeout: 120000 });
+    } catch (e) {
+      failed.push(`${t}: ${(e.stderr || e.stdout || '').toString().split('\n').slice(-3).join(' ').trim()}`);
+    }
+  }
+  if (failed.length) add('FAIL', 'C8', `${failed.length}/${tests.length} 套测试失败`, failed.join(' | '));
+  else add('PASS', 'C8', `${tests.length} 套回归测试全绿`);
+}
+
+checkLineEndings();
+checkDiffNoise();
+checkSingleWriter();
+checkBuildMarker();
+checkVersionBumped();
+checkDistIntegrity();
+checkSilentCatch();
+checkTests();
+
+const width = Math.max(...results.map((r) => r.title.length));
+for (const r of results) {
+  const tag = r.level === 'PASS' ? '[PASS]' : r.level === 'FAIL' ? '[FAIL]' : r.level === 'WARN' ? '[WARN]' : '[SKIP]';
+  console.log(`${tag} ${r.id} ${r.title.padEnd(width)}${r.detail ? '  ' + r.detail : ''}`);
+}
+const fails = results.filter((r) => r.level === 'FAIL').length;
+const warns = results.filter((r) => r.level === 'WARN').length;
+console.log(`\n${fails ? '门禁未通过' : '门禁通过'}：${results.length} 项检查，${fails} FAIL，${warns} WARN`);
+if (fails) process.exit(1);

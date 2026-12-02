@@ -1,0 +1,9 @@
+#!/bin/sh
+# 提交前跑快速门禁（不含全量测试，秒级）
+# 安装：git config core.hooksPath .githooks
+cd "$(git rev-parse --show-toplevel)" || exit 0
+node scripts/preflight.mjs || {
+  echo ""
+  echo "提交被门禁拦下。修完再提交；确需跳过用 git commit --no-verify（但问题不会消失）"
+  exit 1
+}
