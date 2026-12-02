@@ -136,9 +136,10 @@ async function run() {
     const byId = (await call(`/api/questions/${q.id}`)).data.question;
     assert(byId.domain_id === domain.id && !('answer' in byId), '按 ID 取题只返回公开字段');
 
-    const wrong = q.options[1];
+    // 模型固定把正确项写在第一个，服务端会按配额重排；这里只按选项文本判断，不假设位置。
+    const wrong = q.options.find(o => o !== '正确项');
     const attempt = (await post('/api/attempts', { question_id: q.id, answer: wrong, duration_ms: 3000 })).data;
-    assert(!attempt.is_correct && attempt.correct_index === 0, '判错并定位正确选项：' + JSON.stringify(attempt));
+    assert(!attempt.is_correct && q.options[attempt.correct_index] === '正确项', '判错并定位正确选项：' + JSON.stringify(attempt));
     assert(attempt.attempt_id > 0, '返回作答记录 ID 供错因补记');
 
     await post(`/api/attempts/${attempt.attempt_id}/error-tags`, { error_tags: ['概念不清', '审题偏差', '非法标签'] });
@@ -160,6 +161,23 @@ async function run() {
     assert(['先说', '思路', '再看', '线索'].every(x => streamText.includes(x)), '跨分片 SSE 内容无丢失');
     assert(streamText.includes('"done":true'), 'SSE 正常结束');
 
+    // 正确答案位置：模型每题都把正确项写第一个，服务端必须按批次配额摊开。
+    // 配额按「一轮 4 题各位置一次」轮转，测试窗口可能跨轮错位，所以看整体覆盖：
+    // 8 道题必须覆盖 4 个位置，任何位置不超过 3 次（全压在 A 时会是 8/0/0/0）。
+    const positions = [];
+    const ids = [];
+    for (let i = 0; i < 8; i++) {
+      const nq = (await post('/api/questions', { node_id: point.id, difficulty: 2, force_new: true })).data.question;
+      const na = (await post('/api/attempts', { question_id: nq.id, answer: nq.options[0], duration_ms: 800 })).data;
+      ids.push(nq.id);
+      positions.push(na.correct_index);
+    }
+    const tally = [0, 0, 0, 0];
+    positions.forEach(p => { tally[p] += 1; });
+    const dump = `pos=${positions.join('/')} id=${ids.join('/')} tally=${tally.join('/')}`;
+    assert(tally.every(n => n >= 1), '8 道新题覆盖 4 个答案位置：' + dump);
+    assert(tally.every(n => n <= 3), '没有位置占掉一半以上：' + dump);
+
     const exported = await call('/api/export');
     assert((exported.headers.get('content-type') || '').includes('octet-stream'), '导出为二进制备份');
     assert(!exported.data.includes('sk-smoke-test'), '备份不含模型密钥');
@@ -169,6 +187,10 @@ async function run() {
     assert(afterLogout.authed === false, '退出登录撤销令牌');
 
     console.log('SMOKE OK: 核心流程与边界检查通过');
+  } catch (e) {
+    // 失败时把服务端日志带出来，否则只能看到断言，看不到真正原因
+    if (logs.trim()) console.error('服务端日志：\n' + logs.trim());
+    throw e;
   } finally {
     if (token) { try { await post('/api/auth/logout', {}); } catch { /* 已退出 */ } }
     child.kill('SIGTERM');

@@ -243,6 +243,29 @@ function checkRouteBoundary() {
   else add('PASS', 'C13', `路由模块边界清晰（${fs.readdirSync(dir).filter(x => x.endsWith('.mjs')).length} 个模块）`);
 }
 
+// ---------- C15 题目入库必须过选项编排 ----------
+// 模型天然把正确项写第一个，判断题的 options 又是写死的 ['正确','错误']。
+// 少接一条写入路径，用户就会继续看到「答案全是 A」，而且没有任何报错。
+function checkAnswerOrder() {
+  const dir = path.join(ROOT, 'server/routes');
+  const files = ['server/server.mjs', ...(fs.existsSync(dir)
+    ? fs.readdirSync(dir).filter((f) => f.endsWith('.mjs')).map((f) => `server/routes/${f}`)
+    : [])];
+  const missing = [];
+  for (const f of files) {
+    const lines = read(f).split('\n');
+    lines.forEach((line, i) => {
+      if (!line.includes('INSERT INTO question')) return;
+      // 注释不算数：只在注释里提一句 arrangeForStore 而没真调用，同样是漏接
+      const nearby = lines.slice(Math.max(0, i - 12), i + 6)
+        .filter((l) => !/^\s*\/\//.test(l)).join('\n');
+      if (!/arrangeForStore\s*\(|arrangeQuestion\s*\(/.test(nearby)) missing.push(`${f}:${i + 1}`);
+    });
+  }
+  if (missing.length) add('FAIL', 'C15', '题目入库没做选项编排', `${missing.join(', ')}；正确答案会继续挤在 A，调用 arrangeForStore 后再入库`);
+  else add('PASS', 'C15', '题目入库统一走选项编排');
+}
+
 // ---------- C14 前端用到的划线来源必须在后端白名单里 ----------
 // 来源对不上不会报错，只会「划了但不高亮」。资料片段的 chunk 就是这样丢了高亮的。
 function checkHighlightSources() {
@@ -297,6 +320,7 @@ checkRequestGuard();
 checkModelOutput();
 checkRouteBoundary();
 checkHighlightSources();
+checkAnswerOrder();
 checkTests();
 
 const width = Math.max(...results.map((r) => r.title.length));

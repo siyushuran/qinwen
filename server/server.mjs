@@ -11,6 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { registerPathRoutes } from './routes/path.mjs';
 import { registerMaterialRoutes } from './routes/material.mjs';
+import { arrangeQuestion, createPositionPicker } from './option-order.mjs';
 import { scanGenerated } from './text-guard.mjs';
 
 // 生成后过一遍文案护栏。命中禁令就重写一次，再命中退回对应阶段的兜底文案。
@@ -283,6 +284,18 @@ function setSetting(key, value) {
   db.prepare('INSERT INTO setting (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, String(value));
 }
 
+// 选项顺序：正确答案在 A/B/C/D 之间按批次配额轮转，写库时排一次，之后每次打开都一样。
+// 纯随机在小样本下仍会偏，这里的取位保证连续 N 题把 N 个位置各用一次。
+const pickAnswerPosition = createPositionPicker({
+  read: (key) => getSetting(key),
+  write: (key, value) => setSetting(key, value),
+});
+function arrangeForStore(q) {
+  const out = arrangeQuestion(q, pickAnswerPosition);
+  if (out.missed) console.warn('[qingwen] 选项重排后有字母引用未映射', out.missed, '处');
+  return out;
+}
+
 const DEFAULT_SETTINGS = {
   nickname: '小问',
   interests: '',
@@ -527,8 +540,8 @@ function promptMakeQuestion(nodeName, level, difficulty, interests, avoidStems =
 必须严格按该档位出题，同时遵守本课题型：不同档位在推理步数与干扰项强度上要有明显差别，不得只是把题干换个说法；不要为了"生动"把原理套进比喻里。认知层级是知识点本身的属性，难度档由上面的要求决定。
 ${QUESTION_CRAFT_RULES}
 输出严格 JSON（不要 markdown）：
-{"type":"single","stem":"题干","options":["选项A","选项B","选项C","选项D"],"answer":"A","explanation":"解析，简洁讲清为什么"}
-type 只在 "single"（单选）和 "judge"（判断）中选；judge 时 options 为 ["正确","错误"]，answer 为 "正确" 或 "错误"。题干自然、生活化、无应试感。`;
+{"type":"single","stem":"题干","options":["选项甲","选项乙","选项丙","选项丁"],"answer":"选项丙","explanation":"解析，简洁讲清为什么"}
+type 只在 "single"（单选）和 "judge"（判断）中选；judge 时 options 为 ["正确","错误"]，answer 为 "正确" 或 "错误"。answer 必须是某个选项的原文，正确项的位置随机，不要总放第一个。题干自然、生活化、无应试感。`;
 }
 
 // 跨领域出题的桥接类型：把「结合两个知识点」翻译成四种可验证的迁移关系，
@@ -578,8 +591,8 @@ ${relDesc}
 
 ${QUESTION_CRAFT_RULES}
 输出严格 JSON（不要 markdown）：
-{"type":"single","stem":"题干","options":["选项A","选项B","选项C","选项D"],"answer":"A","explanation":"简洁解析，点明桥接关系","bridge":"一句话说清两个知识点的桥接点","bridge_type":"${bridgeType}"}
-type 只在 "single"（单选）和 "judge"（判断）中选；judge 时 options 为 ["正确","错误"]，answer 为 "正确" 或 "错误"。题干自然、无应试感。`;
+{"type":"single","stem":"题干","options":["选项甲","选项乙","选项丙","选项丁"],"answer":"选项乙","explanation":"简洁解析，点明桥接关系","bridge":"一句话说清两个知识点的桥接点","bridge_type":"${bridgeType}"}
+type 只在 "single"（单选）和 "judge"（判断）中选；judge 时 options 为 ["正确","错误"]，answer 为 "正确" 或 "错误"。answer 必须是某个选项的原文，正确项的位置随机，不要总放第一个。题干自然、无应试感。`;
 }
 
 // 润色已有题目：只改文字，不动考点、答案位置和结构。
@@ -818,7 +831,7 @@ function promptMaterialQuestion(nodeName, level, difficulty, chunks, interests, 
 ${QUESTION_CRAFT_RULES}
 输出严格 JSON（不要 markdown）：
 {"type":"single","stem":"题干","options":["选项A","选项B","选项C","选项D"],"answer":"选项原文","explanation":"解析，必须引用资料编号如[2]，简洁","chunk_index":资料编号整数}
-type 只能 single 或 judge；judge 时 options 为 ["正确","错误"]，answer 为 "正确" 或 "错误"；answer 必须是某个选项原文；题干自然、无应试感；涉及争议主张必须写"根据文章"。
+type 只能 single 或 judge；judge 时 options 为 ["正确","错误"]，answer 为 "正确" 或 "错误"；answer 必须是某个选项原文，正确项的位置随机，不要总放第一个；题干自然、无应试感；涉及争议主张必须写"根据文章"。
 
 资料片段：
 ${picked.slice(0, 14000)}`;
@@ -1350,11 +1363,17 @@ function importQuestionBank(items, opts = {}) {
       if (existingQ.has(qKey)) { stats.questions_skipped++; continue; }
       const type = raw.type === 'judge' ? 'judge' : 'single';
       const difficulty = intIn(raw.difficulty, 1, 5, 1);
-      const explanation = typeof raw.explanation === 'string' ? raw.explanation.slice(0, 4000) : '';
+      // 题库答案多为固定顺序（正确答案常在第一位），入库前按配额重排。
+      const ordered = arrangeForStore({
+        type, options, answer,
+        stem,
+        explanation: typeof raw.explanation === 'string' ? raw.explanation.slice(0, 4000) : '',
+      });
+      const explanation = ordered.explanation;
       const sourceUrl = typeof raw.source_url === 'string' ? raw.source_url.slice(0, 500) : '';
       const sourceType = typeof raw.source_type === 'string' ? raw.source_type.slice(0, 40) : '';
       db.prepare('INSERT INTO question (node_id, type, difficulty, stem, options, answer, explanation, model, prompt_ver, created_at, source_key, source_url, source_type, material_id, chunk_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(nodeId, type, difficulty, stem, JSON.stringify(options), answer, explanation,
+        .run(nodeId, type, difficulty, ordered.stem, JSON.stringify(ordered.options), ordered.answer, explanation,
           typeof raw.model === 'string' ? raw.model.slice(0, 80) : (opts.model || 'munger-kb'),
           typeof raw.prompt_ver === 'string' ? raw.prompt_ver.slice(0, 40) : (opts.prompt_ver || 'bank-v1'),
           now(), qKey, sourceUrl, sourceType || opts.source_type || 'munger-kb',
@@ -1393,7 +1412,7 @@ const routes = {};
 // 健康检查
 routes['GET /api/health'] = (req, res) => json(res, 200, {
   ok: true, model_configured: modelAvailable(), time: now(),
-  build: '2026-12-02.9', advice_version: 2, polish_version: 2,
+  build: '2026-12-02.10', advice_version: 2, polish_version: 2,
   theory_version: 2, mastery_version: 2, interleave_version: 2, challenge_version: 2,
   home_version: 1, path_version: 1,
 });
@@ -1874,14 +1893,21 @@ routes['POST /api/challenge/question'] = async (req, res) => {
         retryHint: '上一次输出不能用作综合挑战题。严格按 JSON 结构重写，并真的把两个知识点联系起来，答案必须是某个选项的原文。',
       });
       const normalized = normalizeChallenge(raw);
-      const { type, options, answer, bridge } = normalized;
+      const { type, bridge } = normalized;
       const polished = await autoPolish(normalized, main.name, [other]);
+      const ordered = arrangeForStore({
+        type,
+        options: polished.options,
+        answer: polished.answer,
+        stem: polished.stem,
+        explanation: polished.explanation,
+      });
       inserted = transaction(() => {
         const r = db.prepare(`INSERT INTO question (node_id, type, difficulty, stem, options, answer, explanation,
           model, prompt_ver, created_at, related_node_ids, bridge_type, bridge)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(main.id, type, difficulty,
-            polished.stem.slice(0, 1000), JSON.stringify(polished.options), polished.answer,
-            String(polished.explanation || '').slice(0, 4000), llmConfig().chat_model, `${PROMPT_VER}-challenge`,
+            ordered.stem.slice(0, 1000), JSON.stringify(ordered.options), ordered.answer,
+            String(ordered.explanation || '').slice(0, 4000), llmConfig().chat_model, `${PROMPT_VER}-challenge`,
             now(), relKey, bridgeType, bridge);
         return db.prepare('SELECT * FROM question WHERE id = ?').get(r.lastInsertRowid);
       });
@@ -2090,14 +2116,21 @@ routes['POST /api/questions'] = async (req, res) => {
       // 润色失败回退原文，保证出题本身不会因为文字润色而失败。
       const forPolish = { type, stem: q.stem, options, answer, explanation: q.explanation, bridge };
       const polished = await autoPolish(forPolish, node.name, relatedNodes);
+      const ordered = arrangeForStore({
+        type,
+        options: polished.options,
+        answer: polished.answer,
+        stem: polished.stem,
+        explanation: polished.explanation,
+      });
       const verBase = relatedNodes.length ? `${PROMPT_VER}-bridge-${bridgeType}` : wantOrder ? PROMPT_VER + '-order' : PROMPT_VER;
       const ver = polished !== forPolish ? `${verBase}-polish` : verBase;
       row = transaction(() => {
         const r = db.prepare(`INSERT INTO question (node_id, type, difficulty, stem, options, answer, explanation,
           model, prompt_ver, created_at, related_node_ids, bridge_type, bridge)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-          .run(node.id, type, difficulty, polished.stem.slice(0, 1000), JSON.stringify(polished.options), polished.answer,
-            typeof polished.explanation === 'string' ? polished.explanation.slice(0, 4000) : '', llmConfig().chat_model, ver, now(),
+          .run(node.id, type, difficulty, ordered.stem.slice(0, 1000), JSON.stringify(ordered.options), ordered.answer,
+            typeof ordered.explanation === 'string' ? ordered.explanation.slice(0, 4000) : '', llmConfig().chat_model, ver, now(),
             relKey, bridgeType, bridge);
         const inserted = db.prepare('SELECT * FROM question WHERE id = ?').get(r.lastInsertRowid);
         saveProgress(node.domain_id, node.id, inserted.id, difficulty);
@@ -2506,7 +2539,7 @@ routes['GET /api/highlights/export'] = (req, res) => {
 // ---------- 资料（M4）：快照 → 切块 → 摘要 / 清单 / 出题 / 接地问答 ----------
 // 资料库路由已拆到 routes/material.mjs；loadMaterial 仍被资料对话复用
 const materialApi = registerMaterialRoutes(routes, {
-  db, json, authed, readBody, text, intIn, idIn, idReq, now, transaction, limitOrThrow, modelAvailable, llmChat, llmJson, invalidOutput, retrieveChunks, cleanTags, normalizeQuestion, publicQuestion, answerIndex, parseOrderAnswer, autoPolish, mentionsNode, promptMaterialSummarize, promptMaterialList, promptMaterialQuestion, promptMakeQuestion, promptMakeOrderQuestion, promptBridgeQuestion, promptCrossVerify, promptImageDescribe, promptExplain, framingFor, applyPolishedText, scanGenerated, safeParseObject, contentHash, fail, parseTags, splitMaterial, getSetting, parseModelJson, llmConfig, PROMPT_VER, DATA_DIR,
+  db, json, authed, readBody, text, intIn, idIn, idReq, now, transaction, limitOrThrow, modelAvailable, llmChat, llmJson, invalidOutput, retrieveChunks, cleanTags, normalizeQuestion, publicQuestion, answerIndex, parseOrderAnswer, autoPolish, mentionsNode, promptMaterialSummarize, promptMaterialList, promptMaterialQuestion, promptMakeQuestion, promptMakeOrderQuestion, promptBridgeQuestion, promptCrossVerify, promptImageDescribe, promptExplain, framingFor, applyPolishedText, scanGenerated, safeParseObject, contentHash, fail, parseTags, splitMaterial, getSetting, parseModelJson, llmConfig, PROMPT_VER, DATA_DIR, arrangeForStore,
 });
 const { loadMaterial, materialPublic } = materialApi;
 

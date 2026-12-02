@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 // 资料对话（SSE 流式）仍留在 server.mjs，避免把流式处理混进来。
 export function registerMaterialRoutes(routes, ctx) {
   const {
-    db, json, authed, readBody, text, intIn, idIn, idReq, now, transaction, limitOrThrow, modelAvailable, llmChat, llmJson, invalidOutput, retrieveChunks, cleanTags, normalizeQuestion, publicQuestion, answerIndex, parseOrderAnswer, autoPolish, mentionsNode, promptMaterialSummarize, promptMaterialList, promptMaterialQuestion, promptMakeQuestion, promptMakeOrderQuestion, promptBridgeQuestion, promptCrossVerify, promptImageDescribe, promptExplain, framingFor, applyPolishedText, scanGenerated, safeParseObject, contentHash, fail, parseTags, splitMaterial, getSetting, parseModelJson, llmConfig, PROMPT_VER, DATA_DIR,
+    db, json, authed, readBody, text, intIn, idIn, idReq, now, transaction, limitOrThrow, modelAvailable, llmChat, llmJson, invalidOutput, retrieveChunks, cleanTags, normalizeQuestion, publicQuestion, answerIndex, parseOrderAnswer, autoPolish, mentionsNode, promptMaterialSummarize, promptMaterialList, promptMaterialQuestion, promptMakeQuestion, promptMakeOrderQuestion, promptBridgeQuestion, promptCrossVerify, promptImageDescribe, promptExplain, framingFor, applyPolishedText, scanGenerated, safeParseObject, contentHash, fail, parseTags, splitMaterial, getSetting, parseModelJson, llmConfig, PROMPT_VER, DATA_DIR, arrangeForStore,
   } = ctx;
 
 function loadMaterial(id) {
@@ -265,10 +265,11 @@ routes['POST /api/materials/:id/questions'] = async (req, res, m) => {
       }
       const idx = intIn(q.chunk_index, 0, 10000, picked[0]?.idx ?? 0);
       const chunk = chunks.find(c => c.idx === idx) || picked[0];
+      const ordered = arrangeForStore({ type, options, answer, stem: q.stem, explanation: q.explanation });
       const row = transaction(() => {
         const r = db.prepare('INSERT INTO question (node_id, type, difficulty, stem, options, answer, explanation, model, prompt_ver, created_at, source_key, source_url, source_type, material_id, chunk_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(node.id, type, difficulty, q.stem.slice(0, 1000), JSON.stringify(options), answer,
-            typeof q.explanation === 'string' ? q.explanation.slice(0, 4000) : '', llmConfig().chat_model, PROMPT_VER + (wantOrder ? '-order' : '-material-v1'), now(),
+          .run(node.id, type, difficulty, ordered.stem.slice(0, 1000), JSON.stringify(ordered.options), ordered.answer,
+            typeof ordered.explanation === 'string' ? ordered.explanation.slice(0, 4000) : '', llmConfig().chat_model, PROMPT_VER + (wantOrder ? '-order' : '-material-v1'), now(),
             `article://material/${material.id}/q/${crypto.randomBytes(8).toString('hex')}`, material.source_url || '', 'material', material.id, chunk?.id || null);
         return Number(r.lastInsertRowid);
       });

@@ -6,7 +6,8 @@
 ## 命令
 - 后端：`cd server && PORT=3000 node server.mjs`（依赖 Node 24 内置 `node:sqlite`；本机 Node 22，线上 node:24-alpine，以线上为准）
 - 前端：`cd web && npm install && npm run dev`；`npm run build` 产出 `web/dist/`（被 .gitignore 忽略，不进 Git），由后端同进程托管
-- 测试（临时库 + 模拟模型，不影响线上）：`server/*-test.mjs`，共 18 套，`--full` 会全部跑
+- 测试（临时库 + 模拟模型，不影响线上）：`server/*-test.mjs`，共 19 套，`--full` 会全部跑
+- 存量题答案位置重排：`node server/shuffle-answers.mjs --dry-run` 先看分布，去掉 `--dry-run` 才写库（先备份 DB 三件套）
 - 门禁：`node scripts/preflight.mjs`（秒级）；`--full` 追加全部回归；`--bump YYYY-MM-DD.N` 同步版本水印
 - 部署验收：`node verify.js <URL> web/dist`（唯一验收标准，看「线上 HTML 引用的资源是否真实可访问」）
 - 一次性文章导入：`QW_TOKEN=<token> node server/seed-article.mjs <站点URL> <资料.md> [领域名]`；令牌也可由 `QW_DB=<只读库副本>` 从 setting 表读取
@@ -18,6 +19,7 @@
 - 资料流：粘贴 Markdown 或图片 data URL → 标题切块（约 1200 字）→ 摘要/清单/出题/SSE 问答；中文双字词 + 英文词关键词召回，不引向量库；回答强制带引用编号，争议按「文章称」
 - 记忆卡：`memory_card` 按 node_id 唯一缓存；复习与作答共用证据账本
 - 排序题：`type='order'`，answer 与提交值均为选项原文的 JSON 有序数组
+- 选项顺序：`server/option-order.mjs` 按批次配额把正确项摊到 A/B/C/D（每 4 题一轮各位置一次，每轮顺序重新随机），判断题按 2 个位置轮转；answer 存原文所以重排不改判分。存量题用 `node server/shuffle-answers.mjs` 重排（先备份库）
 - 题库导入幂等靠 `source_key` 前缀，默认 `munger-kb://`；其他来源显式传 `domain_name`/`domain_key`/`source_key_prefix`/`domain_source`
 - 自适应难度：`/api/difficulty/advice` 查 `attempt`+`question`，前 3 题定档、同档连对升/连错降、本知识点样本不足时回退领域累计
 - 学情：`/api/stats` 的 `weak_nodes` 按知识点聚合；`/api/review` 按逾期 + 薄弱度 + 近 7 天错次排序
@@ -47,6 +49,7 @@
 | C12 | 模型输出不许直接 `JSON.parse`，必须走 `llmJson` | 模型输出不可信类 5 次 |
 | C13 | 路由模块不许反向 import `server.mjs` | 防止拆分后出现循环引用 |
 | C14 | 前端用到的划线来源必须在 `HIGHLIGHT_SOURCES` 里 | 资料片段 `chunk` 曾被静默存成 `explanation`，划了回来不高亮 |
+| C15 | 每条 `INSERT INTO question` 附近必须调 `arrangeForStore` | 模型始终把正确项写第一个，判断题选项写死，答案全挤在 A（12-02） |
 
 ## 部署（固定串，禁止临场发挥）
 1. 先提交并推送：**部署的必须是已入库的代码**，工作区脏或本地提交没推上去，NAS 拉到的就是旧代码
@@ -54,6 +57,8 @@
 3. 备份 DB 三件套到 `backup/<原因>-<日期>/`（先停容器）
 4. fnOS 上传（PowerShell 调 `fnos-cli.cmd`，profile `home`；Git Bash 传 `/vol2/...` 会被判 Unsupported path）。**必须 `--overwrite replace`**，`rename` 会留 `_1` 副本且旧文件不覆盖。要传的清单：
    - `server/server.mjs` **加整个 `server/routes/` 目录**——拆模块后漏传 routes 会直接启动失败（容器起不来，health 全挂）
+   - `server/option-order.mjs`——server.mjs 直接 import，漏传同样是启动即崩（同上，不在 routes 目录里容易漏）
+   - 要重排存量题时再传 `server/shuffle-answers.mjs`，然后 `docker exec` 进容器跑；不重排可以不传
    - `web/dist/index.html`、`web/dist/assets/` 下新增的哈希文件
    - 上传后核对远端字节数与本地一致，不一致就是没覆盖或传截断
 5. 删掉旧哈希 assets（`index.html` 已不引用的）
