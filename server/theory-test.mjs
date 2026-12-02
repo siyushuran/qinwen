@@ -111,7 +111,20 @@ async function run() {
     assert(right.is_correct === 1, '答对判定正确');
     assert(!right.theory_excerpt, '答对不回填理论段落');
 
-    console.log('THEORY OK: 理论卡生成缓存与答错回链均生效');
+    // 理论卡正文可划线：前端「原处高亮」的判定是 同知识点 + 同来源 + 卡内含该片段，
+    // 这里按同样条件回查一次，确保划下的句子真能回到理论卡里标出来
+    const card = first.card.content;
+    const picked = card.slice(0, 12).trim();
+    assert(picked.length >= 2, '理论卡正文可用于划线');
+    const hl = await post('/api/highlights', {
+      text: picked, source: 'theory', node_id: point.id, domain_id: domain.id, question_id: q.question.id,
+    });
+    assert(hl.highlight.source === 'theory', '理论卡划线来源被改写');
+    const list = await call('/api/highlights');
+    const back = list.items.find(h => h.node_id === point.id && h.source === 'theory' && card.includes(h.text));
+    assert(back && back.text === picked, '理论卡划线没能回到原处高亮');
+
+    console.log('THEORY OK: 理论卡生成缓存、答错回链与正文划线均生效');
   } finally {
     child.kill('SIGTERM');
     mock.close();

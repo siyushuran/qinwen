@@ -23,6 +23,7 @@
 - 学情：`/api/stats` 的 `weak_nodes` 按知识点聚合；`/api/review` 按逾期 + 薄弱度 + 近 7 天错次排序
 - 跨领域题：`question.related_node_ids`/`bridge_type`/`bridge`；缓存按主节点+难度+关联组合+桥接方式隔离；主节点独占记账
 - 学习路径子模板：`/path/:id`，`domain.path_enabled` 开关，`diagnosis_card`/`diagnosis_mark`/`artifact` 三张表独立，不写 mastery
+- 划线收藏：`highlight.source` 是白名单常量（`HIGHLIGHT_SOURCES`）；来源决定「能否回到原处高亮」，题目内的按 `question_id` 匹配，理论卡按 `node_id`（同节点共用一份卡）、资料片段按 `material_id + chunk_id` 匹配。未知来源直接 400，不许静默降级
 
 ## 三条不变式
 1. **单一写入口**：`node.mastery` 只能在 `updateMasteryEvidence()` 内落库。任何新功能（复习、挑战、诊断、产物）都不许自己 `UPDATE node SET mastery`，否则两条路径互相覆盖（H1 事故）。同理，等级只看 `mastery_evidence`，不要另建一套计数。
@@ -45,6 +46,7 @@
 | C11 | 前端异步不许手写序号，统一走 `useRequestGuard` | 竞态复发 2 次（11-27、12-02） |
 | C12 | 模型输出不许直接 `JSON.parse`，必须走 `llmJson` | 模型输出不可信类 5 次 |
 | C13 | 路由模块不许反向 import `server.mjs` | 防止拆分后出现循环引用 |
+| C14 | 前端用到的划线来源必须在 `HIGHLIGHT_SOURCES` 里 | 资料片段 `chunk` 曾被静默存成 `explanation`，划了回来不高亮 |
 
 ## 部署（固定串，禁止临场发挥）
 1. 先提交并推送：**部署的必须是已入库的代码**，工作区脏或本地提交没推上去，NAS 拉到的就是旧代码

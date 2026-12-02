@@ -1393,7 +1393,7 @@ const routes = {};
 // 健康检查
 routes['GET /api/health'] = (req, res) => json(res, 200, {
   ok: true, model_configured: modelAvailable(), time: now(),
-  build: '2026-12-02.7', advice_version: 2, polish_version: 2,
+  build: '2026-12-02.8', advice_version: 2, polish_version: 2,
   theory_version: 2, mastery_version: 2, interleave_version: 2, challenge_version: 2,
   home_version: 1, path_version: 1,
 });
@@ -2405,6 +2405,11 @@ routes['GET /api/stats'] = (req, res) => {
   });
 };
 
+// 划线来源白名单：前端每处可划线文本都必须在这里登记，新增入口漏登记会在提交前被门禁 C14 拦住。
+// 这里原来是「不认识就静默当 explanation」，于是资料片段的 chunk 存进去变成了 explanation，
+// 再回来按 chunk 匹配永远匹配不上，表现为「划了但不高亮」。未知来源改为直接报错。
+const HIGHLIGHT_SOURCES = ['stem', 'explanation', 'chat', 'option', 'theory', 'chunk'];
+
 // 划线收藏：只存用户划下的原文片段，来源题目/领域用于回溯；导入题自动带原始网页链接
 routes['GET /api/highlights'] = (req, res) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
@@ -2433,7 +2438,10 @@ routes['POST /api/highlights'] = async (req, res) => {
   const b = await readBody(req);
   const text = typeof b.text === 'string' ? b.text.trim().slice(0, 2000) : '';
   if (!text || text.length < 2) return json(res, 400, { error: '划线内容不能为空或过短' });
-  const source = ['stem', 'explanation', 'chat', 'option'].includes(b.source) ? b.source : 'explanation';
+  const source = typeof b.source === 'string' ? b.source.trim() : '';
+  if (!HIGHLIGHT_SOURCES.includes(source)) {
+    return json(res, 400, { error: `划线来源不合法：${source || '(空)'}，允许 ${HIGHLIGHT_SOURCES.join('/')}` });
+  }
   const questionId = idIn(b.question_id);
   const nodeId = idIn(b.node_id);
   const domainId = idIn(b.domain_id);

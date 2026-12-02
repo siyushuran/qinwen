@@ -150,6 +150,11 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
   const hlFor = (source, text) => hlRef.current.filter(h =>
     h.question_id === question?.id && h.source === source && text && h.text && text.includes(h.text)
   );
+  // 理论卡按知识点缓存（同一节点的不同题目拿到的是同一份），所以它的划线只认 node_id。
+  // 若沿用 hlFor 的 question_id 条件，换个题再看理论卡，之前的划线就不见了。
+  const hlForNode = (source, text) => hlRef.current.filter(h =>
+    h.node_id === question?.node_id && h.source === source && text && h.text && text.includes(h.text)
+  );
   const hlMeta = (source) => ({
     source,
     question_id: question?.id || null,
@@ -453,7 +458,9 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
                 {theory ? (
                   <>
                     <p className="small muted mb8">理论卡 · {theory.source === 'material' ? '依据你的资料' : '通用解释'}</p>
-                    <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.7, fontSize: '.95em' }}>{theory.content}</div>
+                    <Highlightable text={theory.content} highlights={hlForNode('theory', theory.content)}
+                      meta={hlMeta('theory')} onAdded={onHlAdded}
+                      style={{ whiteSpace: 'pre-wrap', lineHeight: 1.7, fontSize: '.95em' }} />
                   </>
                 ) : <p className="small muted">正在准备这份说明<span className="dots"></span></p>}
               </div>
@@ -574,7 +581,9 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
                         if (!theory) await loadTheory();
                       }}>看完整理论卡</button>
                     </div>
-                    <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.7, fontSize: '.94em' }}>{result.theory_excerpt}</div>
+                    <Highlightable text={result.theory_excerpt} highlights={hlForNode('theory', result.theory_excerpt)}
+                      meta={hlMeta('theory')} onAdded={onHlAdded}
+                      style={{ whiteSpace: 'pre-wrap', lineHeight: 1.7, fontSize: '.94em' }} />
                   </div>
                 )}
                 {!result.is_correct && (

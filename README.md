@@ -253,21 +253,22 @@ API（均需 Bearer Token）：
 
 ## 划线收藏
 
-在题目卡里选中**题干、作答后的讲解、AI 追问回复**中的任意文字，浮出的「✍️ 划线收藏」按钮会把原句存入划线本；已划线的句子在原处高亮显示。用于收集题库或资料片段里值得回看的句子。
+在题目卡里选中**题干、作答后的讲解、AI 追问回复、理论卡正文**（含答错后回填的理论片段）、资料片段中的任意文字，浮出的「✍️ 划线收藏」按钮会把原句存入划线本；已划线的句子在原处高亮显示。用于收集题库或资料片段里值得回看的句子。
 
 - 入口：底部导航「划线」，或 `#/highlights`
 - 每条划线可加备注、按领域/关键词筛选、跳转到来源知识点或原始网页、删除
 - 「导出」按钮下载 Markdown（`highlights.md`），方便归档到笔记软件
-- 划线来源（题干/讲解/追问）与来源题目、原始网页链接由服务端从题目反查写入，客户端无法伪造
+- 划线来源（`stem`/`explanation`/`chat`/`option`/`theory`/`chunk`）与来源题目、原始网页链接由服务端从题目反查写入，客户端无法伪造；来源不在白名单里直接 400，不会静默存成别的来源
+- 理论卡按知识点缓存，同一知识点的不同题目共用一份卡，所以理论卡上的划线按 `node_id` 归属，换题再看仍在原处高亮
 
 API（均需 Bearer Token）：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/highlights?q=&domain_id=&limit=&offset=` | 列表，可按内容/备注/题干搜索、按领域过滤 |
-| POST | `/api/highlights` | 新增，body `{text, source, question_id, note}` |
+| POST | `/api/highlights` | 新增，body `{text, source, question_id, node_id, domain_id, material_id, chunk_id, note}` |
 | PATCH | `/api/highlights/:id` | 改备注 |
 | DELETE | `/api/highlights/:id` | 删除 |
 | GET | `/api/highlights/export` | 导出 Markdown |
 
-验证：`node server/highlight-test.mjs`（临时库，覆盖增删改查/搜索/导出/来源反查）。
+验证：`node server/highlight-test.mjs`（临时库，覆盖增删改查/搜索/导出/来源反查/来源白名单）；`node server/theory-test.mjs` 覆盖理论卡正文划线的端到端回链。

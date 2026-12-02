@@ -243,6 +243,30 @@ function checkRouteBoundary() {
   else add('PASS', 'C13', `路由模块边界清晰（${fs.readdirSync(dir).filter(x => x.endsWith('.mjs')).length} 个模块）`);
 }
 
+// ---------- C14 前端用到的划线来源必须在后端白名单里 ----------
+// 来源对不上不会报错，只会「划了但不高亮」。资料片段的 chunk 就是这样丢了高亮的。
+function checkHighlightSources() {
+  const srv = read('server/server.mjs');
+  const m = srv.match(/const HIGHLIGHT_SOURCES = \[([^\]]*)\]/);
+  if (!m) return add('FAIL', 'C14', '划线来源白名单缺失', 'server.mjs 找不到 HIGHLIGHT_SOURCES，来源会被静默降级');
+  const allowed = new Set([...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]));
+  const used = new Set();
+  const walk = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) { walk(p); continue; }
+      if (!/\.jsx?$/.test(e.name)) continue;
+      const src = fs.readFileSync(p, 'utf8');
+      for (const hit of src.matchAll(/(?:hlFor|hlForNode|hlMeta|meta)\(\s*'([a-z_]+)'/g)) used.add(hit[1]);
+      for (const hit of src.matchAll(/source:\s*'([a-z_]+)'/g)) used.add(hit[1]);
+    }
+  };
+  walk(path.join(ROOT, 'web/src'));
+  const missing = [...used].filter((s) => !allowed.has(s));
+  if (missing.length) add('FAIL', 'C14', '划线来源未在后端登记', `${missing.join(', ')} 不在 HIGHLIGHT_SOURCES；存进去会被拒或对不上原处高亮`);
+  else add('PASS', 'C14', `划线来源一致（${used.size} 种，含 ${[...used].sort().join('/')}）`);
+}
+
 // ---------- C8 回归测试 ----------
 function checkTests() {
   if (!FULL) return add('SKIP', 'C8', '未跑回归测试', '加 --full 运行全部 server/*-test.mjs');
@@ -272,6 +296,7 @@ checkIdParams();
 checkRequestGuard();
 checkModelOutput();
 checkRouteBoundary();
+checkHighlightSources();
 checkTests();
 
 const width = Math.max(...results.map((r) => r.title.length));

@@ -82,6 +82,28 @@ try {
   assert((await call(`/api/highlights/${id}`, { method: 'DELETE', token })).status === 200, '删除失败');
   assert((await call('/api/highlights', { token })).data.total === 0, '删除后应为空');
 
+  // ---- 来源语义：划线能不能回到原处高亮，全靠 source 原样存下来 ----
+  // 理论卡按知识点归属（同一节点的题共用一份卡），所以只认 node_id
+  const theory = await call('/api/highlights', { method: 'POST', token, body: {
+    text: '逆向思维的本质是反过来想', source: 'theory', node_id: nodeId, domain_id: domainId,
+  } });
+  assert(theory.status === 200, '理论卡划线失败 ' + JSON.stringify(theory.data));
+  assert(theory.data.highlight.source === 'theory', `理论卡划线来源被改成 ${theory.data.highlight.source}，回来就匹配不上`);
+  assert(theory.data.highlight.node_id === nodeId, '理论卡划线未归属知识点');
+
+  // 资料片段曾因 source='chunk' 不在白名单被静默存成 explanation，划了再回来永远不高亮
+  const chunk = await call('/api/highlights', { method: 'POST', token, body: {
+    text: '资料里的原句', source: 'chunk', node_id: nodeId, domain_id: domainId,
+  } });
+  assert(chunk.status === 200, '资料片段划线失败 ' + JSON.stringify(chunk.data));
+  assert(chunk.data.highlight.source === 'chunk', `资料片段来源被改成 ${chunk.data.highlight.source}`);
+
+  // 未知来源不许静默降级：存成别的来源等于给用户一条永远不高亮的划线
+  const bad = await call('/api/highlights', { method: 'POST', token, body: { text: '随便一句话', source: 'nope' } });
+  assert(bad.status === 400, `未知来源应 400，实际 ${bad.status}`);
+  const noSource = await call('/api/highlights', { method: 'POST', token, body: { text: '没有来源的一句话' } });
+  assert(noSource.status === 400, `缺来源应 400，实际 ${noSource.status}`);
+
   console.log('HIGHLIGHT TEST OK ✅');
 } catch (e) {
   console.error('测试失败', e.stack, '\n日志:', log.slice(-800));
