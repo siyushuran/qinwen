@@ -34,6 +34,10 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
   const [streaming, setStreaming] = useState(false);
   const [theory, setTheory] = useState(null); // 当前知识点的理论卡，按需加载
   const [theoryOpen, setTheoryOpen] = useState(false);
+  const theorySeqRef = useRef(0); // 切题时递增，旧请求回来不能覆盖新题的理论卡
+  const challengingRef = useRef(false); // 防连点综合挑战
+  // 切题时重置理论卡：递增序号让在途的旧请求作废
+  const resetTheory = () => { theorySeqRef.current++; setTheory(null); setTheoryOpen(false); };
   const [difficulty, setDifficulty] = useState(1);
   const [autoDifficulty, setAutoDifficulty] = useState(() => localStorage.getItem('qw_auto_difficulty') !== '0');
   const autoRef = useRef(autoDifficulty);
@@ -84,7 +88,7 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
           if (q && active.some(n => n.id === q.node_id) && (!focusNode || q.node_id === Number(focusNode))) {
             seenIdsRef.current = [q.id];
             setOrderDraft([]);
-            setTheory(null); setTheoryOpen(false);
+            resetTheory();
             setQuestion(q);
             setDifficulty(q.difficulty || 1);
             askStartRef.current = Date.now();
@@ -205,7 +209,7 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
         }),
       });
       setQuestion(data.question);
-      setTheory(null); setTheoryOpen(false);
+      resetTheory();
       if (data.question?.id && !seenIdsRef.current.includes(data.question.id)) {
         seenIdsRef.current = [...seenIdsRef.current, data.question.id];
       }
@@ -217,14 +221,15 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
   };
 
   const startChallenge = async () => {
-    if (!challenge?.unlocked) return;
+    if (!challenge?.unlocked || challengingRef.current) return;
+    challengingRef.current = true;
     setPhase('asking');
     try {
       const data = await api('/api/challenge/question', {
         method: 'POST', body: JSON.stringify({ domain_id: Number(domainId), seq: challenge.ready_count }),
       });
       setQuestion(data.question);
-      setTheory(null); setTheoryOpen(false);
+      resetTheory();
       setSelected(null); setOrderDraft([]); setResult(null); setChat([]);
       askStartRef.current = Date.now();
       setPhase('ready');
@@ -232,15 +237,16 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
     } catch (e) {
       toast(e.message || '综合题生成失败', 'err');
       setPhase('idle');
-    }
+    } finally { challengingRef.current = false; }
   };
 
   const loadTheory = async () => {
     if (!question?.node_id || theory) return;
+    const seq = ++theorySeqRef.current;
     try {
       const data = await api(`/api/nodes/${question.node_id}/theory`);
-      setTheory(data.card);
-    } catch (e) { toast(e.message || '理论卡加载失败', 'err'); }
+      if (seq === theorySeqRef.current) setTheory(data.card);
+    } catch (e) { if (seq === theorySeqRef.current) toast(e.message || '理论卡加载失败', 'err'); }
   };
 
   const submitAnswer = async () => {

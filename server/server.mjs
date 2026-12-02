@@ -168,6 +168,8 @@ CREATE TABLE IF NOT EXISTS mastery_evidence (
   correct_days TEXT DEFAULT '[]',
   correct_difficulties TEXT DEFAULT '[]',
   recent_results TEXT DEFAULT '[]',
+  last_question_id INT,
+  last_question_day TEXT DEFAULT '',
   streak INT DEFAULT 0,
   level TEXT DEFAULT 'new',
   updated_at TEXT
@@ -197,6 +199,8 @@ ensureColumn('chat_turn', 'material_id', 'INT');
 ensureColumn('chat_turn', 'source_chunk_ids', "TEXT DEFAULT '[]'");
 ensureColumn('highlight', 'material_id', 'INT');
 ensureColumn('highlight', 'chunk_id', 'INT');
+ensureColumn('mastery_evidence', 'last_question_id', 'INT');
+ensureColumn('mastery_evidence', 'last_question_day', "TEXT DEFAULT ''");
 
 // ---------- 偏好与配置 ----------
 function getSetting(key, fallback = null) {
@@ -854,27 +858,36 @@ function challengeStatus(domainId) {
     chapters: chapters.size, need_nodes: CHALLENGE_MIN_NODES, need_chapters: CHALLENGE_MIN_CHAPTERS,
     reason: unlocked ? '可以开始综合挑战' : reasons.join('，') };
 }
-function updateMasteryEvidence(nodeId, isCorrect, difficulty, createdAt) {
+// questionId 为 0 表示记忆卡复习（不是一道题），复习不参与同题去重。
+function updateMasteryEvidence(nodeId, isCorrect, difficulty, createdAt, questionId = 0) {
   const prev = db.prepare('SELECT * FROM mastery_evidence WHERE node_id = ?').get(nodeId) || {
-    correct_count: 0, wrong_count: 0, correct_days: '[]', correct_difficulties: '[]', recent_results: '[]', streak: 0,
+    correct_count: 0, wrong_count: 0, correct_days: '[]', correct_difficulties: '[]',
+    recent_results: '[]', streak: 0, last_question_id: null, last_question_day: '',
   };
   let days = [], diffs = [], recent = [];
   try { days = JSON.parse(prev.correct_days || '[]'); } catch { days = []; }
   try { diffs = JSON.parse(prev.correct_difficulties || '[]'); } catch { diffs = []; }
   try { recent = JSON.parse(prev.recent_results || '[]'); } catch { recent = []; }
-  const day = String(createdAt || now()).slice(0, 10);
+  // 用本地日历日而非 UTC 日期：UTC+8 的用户凌晨作答不该被算成前一天
+  const stamp = new Date(createdAt || now());
+  const day = `${stamp.getFullYear()}-${String(stamp.getMonth() + 1).padStart(2, '0')}-${String(stamp.getDate()).padStart(2, '0')}`;
+  const qid = intIn(questionId, 0, 2147483647, 0);
+  // 同一道题同一天重复提交只计一次，防止刷次数把等级顶上去
+  const duplicate = qid > 0 && prev.last_question_id === qid && prev.last_question_day === day;
   const d = intIn(difficulty, 1, 5, 1);
-  const correctCount = prev.correct_count + (isCorrect ? 1 : 0);
-  const wrongCount = prev.wrong_count + (isCorrect ? 0 : 1);
+  const correctCount = prev.correct_count + (isCorrect && !duplicate ? 1 : 0);
+  const wrongCount = prev.wrong_count + (!isCorrect && !duplicate ? 1 : 0);
   const streak = isCorrect ? prev.streak + 1 : 0;
-  if (isCorrect) {
+  if (isCorrect && !duplicate) {
     if (!days.includes(day)) days.push(day);
     if (!diffs.includes(d)) diffs.push(d);
   }
   // 近期正确率只看最近 5 次，避免早期蒙对的记录把后来的连续答错稀释掉
-  recent.push(isCorrect ? 1 : 0);
-  if (recent.length > 5) recent = recent.slice(-5);
-  const recentRate = recent.reduce((a, b) => a + b, 0) / recent.length;
+  if (!duplicate) {
+    recent.push(isCorrect ? 1 : 0);
+    if (recent.length > 5) recent = recent.slice(-5);
+  }
+  const recentRate = recent.length ? recent.reduce((a, b) => a + b, 0) / recent.length : 0;
   let level = 'new';
   if (correctCount + wrongCount > 0) {
     level = 'learning';
@@ -883,12 +896,15 @@ function updateMasteryEvidence(nodeId, isCorrect, difficulty, createdAt) {
     if (strong) level = 'mastered';
     else if (enough) level = 'familiar';
   }
-  db.prepare(`INSERT INTO mastery_evidence (node_id, correct_count, wrong_count, correct_days, correct_difficulties, recent_results, streak, level, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  db.prepare(`INSERT INTO mastery_evidence (node_id, correct_count, wrong_count, correct_days, correct_difficulties, recent_results, last_question_id, last_question_day, streak, level, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(node_id) DO UPDATE SET correct_count = excluded.correct_count, wrong_count = excluded.wrong_count,
       correct_days = excluded.correct_days, correct_difficulties = excluded.correct_difficulties,
-      recent_results = excluded.recent_results, streak = excluded.streak, level = excluded.level, updated_at = excluded.updated_at`)
-    .run(nodeId, correctCount, wrongCount, JSON.stringify(days), JSON.stringify(diffs), JSON.stringify(recent), streak, level, now());
+      recent_results = excluded.recent_results, last_question_id = excluded.last_question_id,
+      last_question_day = excluded.last_question_day, streak = excluded.streak,
+      level = excluded.level, updated_at = excluded.updated_at`)
+    .run(nodeId, correctCount, wrongCount, JSON.stringify(days), JSON.stringify(diffs), JSON.stringify(recent),
+      qid || prev.last_question_id || null, qid ? day : (prev.last_question_day || ''), streak, level, now());
   // 连续值映射到区间，保持对外兼容；等级决定下限，近期正确率在区间内微调
   const floor = { new: 0, learning: 0.18, familiar: 0.55, mastered: 0.82 }[level];
   const ceiling = { new: 0.17, learning: 0.54, familiar: 0.81, mastered: 1 }[level];
@@ -903,20 +919,21 @@ function migrateMasteryFromHistory() {
     LEFT JOIN mastery_evidence me ON me.node_id = a.node_id
     WHERE me.node_id IS NULL AND a.node_id IS NOT NULL`).all();
   if (!nodes.length) return 0;
-  const rows = db.prepare(`SELECT a.is_correct, a.created_at, q.difficulty
+  const rows = db.prepare(`SELECT a.is_correct, a.created_at, q.difficulty, a.question_id
     FROM attempt a LEFT JOIN question q ON q.id = a.question_id
     WHERE a.node_id = ? ORDER BY a.created_at ASC, a.id ASC`);
   let migrated = 0;
-  transaction(() => {
-    for (const { node_id } of nodes) {
+  // 每个节点一个短事务，避免单个巨型事务长时间持有写锁阻塞服务
+  for (const { node_id } of nodes) {
+    transaction(() => {
       let lastMastery = 0;
       for (const r of rows.all(node_id)) {
-        lastMastery = updateMasteryEvidence(node_id, r.is_correct === 1, r.difficulty || 1, r.created_at).mastery;
+        lastMastery = updateMasteryEvidence(node_id, r.is_correct === 1, r.difficulty || 1, r.created_at, r.question_id || 0).mastery;
       }
       db.prepare('UPDATE node SET mastery = ? WHERE id = ?').run(lastMastery, node_id);
-      migrated++;
-    }
-  });
+    });
+    migrated++;
+  }
   return migrated;
 }
 
@@ -955,6 +972,12 @@ class HttpError extends Error {
   constructor(code, message) { super(message); this.code = code; }
 }
 function fail(code, message) { throw new HttpError(code, message); }
+// 必须合法的正整数时用这个，避免 intIn 把 -1 钳到下限 1 绕过校验
+function positiveId(value) {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1 || n > 2147483647) fail(400, '参数必须是正整数');
+  return n;
+}
 function intIn(value, min, max, fallback) {
   const n = Number(value);
   return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.trunc(n))) : fallback;
@@ -1017,6 +1040,8 @@ function purgeNodes(domainId) {
   db.prepare('DELETE FROM question WHERE node_id IN (SELECT id FROM node WHERE domain_id = ?)').run(domainId);
   db.prepare('DELETE FROM review_slot WHERE node_id IN (SELECT id FROM node WHERE domain_id = ?)').run(domainId);
   db.prepare('DELETE FROM memory_card WHERE node_id IN (SELECT id FROM node WHERE domain_id = ?)').run(domainId);
+  db.prepare('DELETE FROM theory_card WHERE node_id IN (SELECT id FROM node WHERE domain_id = ?)').run(domainId);
+  db.prepare('DELETE FROM mastery_evidence WHERE node_id IN (SELECT id FROM node WHERE domain_id = ?)').run(domainId);
   db.prepare('DELETE FROM progress WHERE domain_id = ?').run(domainId);
   db.prepare('DELETE FROM node WHERE domain_id = ?').run(domainId);
 }
@@ -1148,8 +1173,8 @@ const routes = {};
 // 健康检查
 routes['GET /api/health'] = (req, res) => json(res, 200, {
   ok: true, model_configured: modelAvailable(), time: now(),
-  build: '2026-12-01.4', advice_version: 2, polish_version: 2,
-  theory_version: 1, mastery_version: 1, interleave_version: 1, challenge_version: 1,
+  build: '2026-12-02.1', advice_version: 2, polish_version: 2,
+  theory_version: 2, mastery_version: 2, interleave_version: 2, challenge_version: 2,
 });
 
 // 鉴权
@@ -1352,30 +1377,41 @@ routes['GET /api/nodes/:id/theory'] = async (req, res, m) => {
   const existing = db.prepare('SELECT * FROM theory_card WHERE node_id = ?').get(nodeId);
   if (existing) return json(res, 200, { card: existing, cached: true });
   if (!modelAvailable()) return json(res, 500, { error: '模型未配置：请先在设置页填写模型配置' });
-  // 资料切块按知识点名召回，让孩子能回到原文核对
-  const chunks = db.prepare(`SELECT mc.* FROM material_chunk mc JOIN material mt ON mt.id = mc.material_id
-    WHERE mt.domain_id = ? ORDER BY mc.id`).all(node.domain_id);
-  const picked = retrieveChunks(chunks.map(c => ({ ...c, heading: c.heading || '' })), node.name, 6);
-  let content;
-  try {
-    const out = await llmChat([{ role: 'user', content: promptTheoryCard(node.name, picked) }], { json: true });
-    const parsed = JSON.parse(out);
-    if (!parsed || typeof parsed.content !== 'string' || !parsed.content.trim()) throw new Error('invalid theory card');
-    content = parsed.content.trim().slice(0, 4000);
-  } catch (e) {
-    if (e instanceof HttpError) throw e;
-    return json(res, 502, { error: '理论卡生成失败：模型输出不可用，请重试' });
-  }
-  const source = picked.length ? 'material' : 'generated';
-  const chunkIds = picked.map(c => c.id);
-  const card = transaction(() => {
-    db.prepare(`INSERT INTO theory_card (node_id, content, source, source_chunk_ids, created_at)
-      VALUES (?, ?, ?, ?, ?) ON CONFLICT(node_id) DO UPDATE SET content = excluded.content,
-      source = excluded.source, source_chunk_ids = excluded.source_chunk_ids, created_at = excluded.created_at`)
-      .run(nodeId, content, source, JSON.stringify(chunkIds), now());
-    return db.prepare('SELECT * FROM theory_card WHERE node_id = ?').get(nodeId);
+  // 整个「查缓存→生成→写入」在节点锁内串行，避免并发把同一个节点生成两次
+  let result;
+  await withNodeLock(nodeId, async () => {
+    const again = db.prepare('SELECT * FROM theory_card WHERE node_id = ?').get(nodeId);
+    if (again) { result = { card: again, cached: true }; return; }
+    const chunks = db.prepare(`SELECT mc.* FROM material_chunk mc JOIN material mt ON mt.id = mc.material_id
+      WHERE mt.domain_id = ? ORDER BY mc.id`).all(node.domain_id);
+    const picked = retrieveChunks(chunks.map(c => ({ ...c, heading: c.heading || '' })), node.name, 6);
+    let content;
+    try {
+      const out = await llmChat([{ role: 'user', content: promptTheoryCard(node.name, picked) }], { json: true });
+      const parsed = JSON.parse(out);
+      if (!parsed || typeof parsed.content !== 'string' || !parsed.content.trim()) throw new Error('invalid theory card');
+      content = parsed.content.trim().slice(0, 4000);
+      // 有资料时剔除幻觉编号：只保留指向真实召回片段的 [n]，避免把用户导向错误出处
+      if (picked.length) {
+        const valid = new Set(picked.map(c => c.idx));
+        content = content.split('\n').map(line =>
+          line.replace(/\[(\d+)\]/g, (m, n) => valid.has(Number(n)) ? m : '')).join('\n');
+      }
+    } catch (e) {
+      if (e instanceof HttpError) throw e;
+      fail(502, '理论卡生成失败：模型输出不可用，请重试');
+    }
+    const source = picked.length ? 'material' : 'generated';
+    const card = transaction(() => {
+      db.prepare(`INSERT INTO theory_card (node_id, content, source, source_chunk_ids, created_at)
+        VALUES (?, ?, ?, ?, ?) ON CONFLICT(node_id) DO UPDATE SET content = excluded.content,
+        source = excluded.source, source_chunk_ids = excluded.source_chunk_ids, created_at = excluded.created_at`)
+        .run(nodeId, content, source, JSON.stringify(picked.map(c => c.id)), now());
+      return db.prepare('SELECT * FROM theory_card WHERE node_id = ?').get(nodeId);
+    });
+    result = { card, cached: false };
   });
-  json(res, 200, { card, cached: false });
+  json(res, 200, result);
 };
 
 // 答错时从理论卡里召回最相关的一段，作为「错哪补哪」的稳定文本依据
@@ -1424,6 +1460,8 @@ routes['DELETE /api/nodes/:id'] = (req, res, m) => {
     db.prepare(`DELETE FROM attempt WHERE node_id IN (${ph})`).run(...ids);
     db.prepare(`DELETE FROM question WHERE node_id IN (${ph})`).run(...ids);
     db.prepare(`DELETE FROM review_slot WHERE node_id IN (${ph})`).run(...ids);
+    db.prepare(`DELETE FROM theory_card WHERE node_id IN (${ph})`).run(...ids);
+    db.prepare(`DELETE FROM mastery_evidence WHERE node_id IN (${ph})`).run(...ids);
     db.prepare(`DELETE FROM progress WHERE node_id IN (${ph})`).run(...ids);
     db.prepare(`DELETE FROM node WHERE id IN (${ph})`).run(...ids);
   });
@@ -1532,11 +1570,12 @@ routes['GET /api/mastery'] = (req, res) => {
     FROM node n JOIN domain d ON d.id = n.domain_id
     LEFT JOIN mastery_evidence me ON me.node_id = n.id
     ${where} ORDER BY n.domain_id, n.id`).all(...args);
+  const safeLen = (raw) => { try { const a = JSON.parse(raw || '[]'); return Array.isArray(a) ? a.length : 0; } catch { return 0; } };
   const items = rows.map(r => ({
     ...r,
     label: MASTERY_LABEL[r.level] || '未开始',
-    days: JSON.parse(r.correct_days || '[]').length,
-    difficulties: JSON.parse(r.correct_difficulties || '[]').length,
+    days: safeLen(r.correct_days),
+    difficulties: safeLen(r.correct_difficulties),
   }));
   const summary = {};
   for (const it of items) summary[it.level] = (summary[it.level] || 0) + 1;
@@ -1549,8 +1588,7 @@ routes['POST /api/challenge/question'] = async (req, res) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
   limitOrThrow(req, 'challenge', 12, 60 * 1000);
   const b = await readBody(req);
-  const domainId = intIn(b.domain_id, 1, 2147483647, 0);
-  if (!domainId) return json(res, 400, { error: '缺少 domain_id' });
+  const domainId = positiveId(b.domain_id);
   const status = challengeStatus(domainId);
   if (!status.unlocked) return json(res, 403, { error: `综合挑战未解锁：${status.reason}` });
   if (!modelAvailable()) return json(res, 500, { error: '模型未配置：请先在设置页填写模型配置' });
@@ -1568,39 +1606,52 @@ routes['POST /api/challenge/question'] = async (req, res) => {
   const framing = framingFor(difficulty, seq);
   const bridgeType = bridgeTypeOf('auto', difficulty, seq);
   const interests = getSetting('interests') || '';
-  const prompt = promptBridgeQuestion({ name: main.name }, [other], main.cognitive_level,
-    difficulty, interests, bridgeType, [], framing);
   let inserted;
-  try {
-    const content = await llmChat([{ role: 'user', content: prompt }], { json: true });
-    const q = JSON.parse(content);
-    if (!q || typeof q.stem !== 'string' || !q.stem.trim()) throw new Error('invalid question');
-    const bridge = typeof q.bridge === 'string' ? q.bridge.trim().slice(0, 300) : '';
-    if (bridge.length < 4) throw new Error('missing bridge');
-    const body = `${q.stem}\n${typeof q.explanation === 'string' ? q.explanation : ''}\n${bridge}`;
-    if (!mentionsNode(body, other.name)) throw new Error('bridge not grounded');
-    const type = q.type === 'judge' ? 'judge' : 'single';
-    const options = type === 'judge' ? ['正确', '错误']
-      : (Array.isArray(q.options) ? q.options : []).filter(o => typeof o === 'string' && o.trim())
-        .map(o => o.trim().slice(0, 300)).slice(0, 6);
-    const answer = typeof q.answer === 'string' ? q.answer.trim().slice(0, 300) : '';
-    if (options.length < 2 || answerIndex(answer, options, true) < 0) throw new Error('invalid answer');
-    const normalized = { type, stem: q.stem, options, answer, explanation: q.explanation || '', bridge };
-    const polished = await autoPolish(normalized, main.name, [other]);
-    inserted = transaction(() => {
-      const r = db.prepare(`INSERT INTO question (node_id, type, difficulty, stem, options, answer, explanation,
-        model, prompt_ver, created_at, related_node_ids, bridge_type, bridge)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(main.id, type, difficulty,
-          polished.stem.slice(0, 1000), JSON.stringify(polished.options), polished.answer,
-          String(polished.explanation || '').slice(0, 4000), llmConfig().chat_model, `${PROMPT_VER}-challenge`,
-          now(), JSON.stringify([other.id]), bridgeType, bridge);
-      return db.prepare('SELECT * FROM question WHERE id = ?').get(r.lastInsertRowid);
-    });
-  } catch (e) {
-    if (e instanceof HttpError) throw e;
-    return json(res, 502, { error: '综合题生成失败：题目没有形成真正的跨章桥接，请重试' });
-  }
-  json(res, 200, { question: publicQuestion(inserted), challenge: true,
+  let reused = false;
+  await withNodeLock(main.id, async () => {
+    // 近题去重：同一对主/关联节点最近已有挑战题就直接复用，避免连点生成重复题
+    const relKey = JSON.stringify([other.id]);
+    const recent = db.prepare(`SELECT * FROM question WHERE node_id = ? AND prompt_ver LIKE '%-challenge'
+      AND COALESCE(related_node_ids, '[]') = ? ORDER BY id DESC LIMIT 1`).get(main.id, relKey);
+    const challengeCount = db.prepare(`SELECT COUNT(*) AS n FROM question WHERE node_id = ? AND prompt_ver LIKE '%-challenge'`).get(main.id).n;
+    if (challengeCount >= 200) fail(409, '该知识点的综合题已达上限');
+    if (recent && !b.regenerate) {
+      inserted = recent; reused = true;
+      return;
+    }
+    const prompt = promptBridgeQuestion({ name: main.name }, [other], main.cognitive_level,
+      difficulty, interests, bridgeType, [], framing);
+    try {
+      const content = await llmChat([{ role: 'user', content: prompt }], { json: true });
+      const q = JSON.parse(content);
+      if (!q || typeof q.stem !== 'string' || !q.stem.trim()) throw new Error('invalid question');
+      const bridge = typeof q.bridge === 'string' ? q.bridge.trim().slice(0, 300) : '';
+      if (bridge.length < 4) throw new Error('missing bridge');
+      const body = `${q.stem}\n${typeof q.explanation === 'string' ? q.explanation : ''}\n${bridge}`;
+      if (!mentionsNode(body, other.name)) throw new Error('bridge not grounded');
+      const type = q.type === 'judge' ? 'judge' : 'single';
+      const options = type === 'judge' ? ['正确', '错误']
+        : (Array.isArray(q.options) ? q.options : []).filter(o => typeof o === 'string' && o.trim())
+          .map(o => o.trim().slice(0, 300)).slice(0, 6);
+      const answer = typeof q.answer === 'string' ? q.answer.trim().slice(0, 300) : '';
+      if (options.length < 2 || answerIndex(answer, options, true) < 0) throw new Error('invalid answer');
+      const normalized = { type, stem: q.stem, options, answer, explanation: q.explanation || '', bridge };
+      const polished = await autoPolish(normalized, main.name, [other]);
+      inserted = transaction(() => {
+        const r = db.prepare(`INSERT INTO question (node_id, type, difficulty, stem, options, answer, explanation,
+          model, prompt_ver, created_at, related_node_ids, bridge_type, bridge)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(main.id, type, difficulty,
+            polished.stem.slice(0, 1000), JSON.stringify(polished.options), polished.answer,
+            String(polished.explanation || '').slice(0, 4000), llmConfig().chat_model, `${PROMPT_VER}-challenge`,
+            now(), relKey, bridgeType, bridge);
+        return db.prepare('SELECT * FROM question WHERE id = ?').get(r.lastInsertRowid);
+      });
+    } catch (e) {
+      if (e instanceof HttpError) throw e;
+      fail(502, '综合题生成失败：题目没有形成真正的跨章桥接，请重试');
+    }
+  });
+  json(res, 200, { question: publicQuestion(inserted), challenge: true, reused,
     primary: { id: main.id, name: main.name }, related: { id: other.id, name: other.name },
     bridge_type: bridgeType });
 };
@@ -1692,7 +1743,8 @@ routes['POST /api/questions'] = async (req, res) => {
   // 自动穿插：七三配比混入其他章节的知识点，复用桥接机制练「该用哪个方法」的辨析。
   // 用出题数做确定性种子，避免随机导致同一知识点反复抽到同一道；显式指定关联节点时完全尊重用户。
   const interleave = b.interleave !== false && b.interleave !== 'false';
-  if (interleave && !relatedIds.length && !wantOrder) {
+  // 只有完全没传关联节点才自动穿插；传了但无效的必须报错，不能被静默替换
+  if (interleave && rawRelated.length === 0 && !wantOrder) {
     const total = db.prepare('SELECT COUNT(*) AS n FROM question WHERE node_id = ?').get(node.id).n;
     if (total % 10 < 3) {
       const candidates = db.prepare(`SELECT n.id FROM node n
@@ -1883,7 +1935,7 @@ routes['POST /api/attempts'] = async (req, res) => {
     }
 
     const node = db.prepare('SELECT domain_id FROM node WHERE id = ?').get(q.node_id);
-    const masteryState = updateMasteryEvidence(q.node_id, Boolean(isCorrect), q.difficulty, now());
+    const masteryState = updateMasteryEvidence(q.node_id, Boolean(isCorrect), q.difficulty, now(), q.id);
     const m = masteryState.mastery;
     db.prepare('UPDATE node SET mastery = ? WHERE id = ?').run(m, q.node_id);
 
@@ -2371,6 +2423,8 @@ routes['POST /api/materials/:id/build'] = async (req, res, m) => {
       db.prepare(`DELETE FROM attempt WHERE node_id IN (${ph})`).run(...old);
       db.prepare(`DELETE FROM question WHERE node_id IN (${ph})`).run(...old);
       db.prepare(`DELETE FROM review_slot WHERE node_id IN (${ph})`).run(...old);
+    db.prepare(`DELETE FROM theory_card WHERE node_id IN (${ph})`).run(...old);
+    db.prepare(`DELETE FROM mastery_evidence WHERE node_id IN (${ph})`).run(...old);
       db.prepare(`DELETE FROM memory_card WHERE node_id IN (${ph})`).run(...old);
       db.prepare(`DELETE FROM progress WHERE node_id IN (${ph})`).run(...old);
       db.prepare(`DELETE FROM node WHERE id IN (${ph})`).run(...old);
@@ -2558,14 +2612,21 @@ routes['POST /api/memory-cards/:id/review'] = async (req, res, m) => {
   const interval = remembered ? (slot ? Math.max(1, Math.round(slot.interval_days * ease)) : 2) : 1;
   ease = remembered ? Math.min(3.2, ease + 0.15) : Math.max(1.3, ease - 0.2);
   const due = new Date(Date.now() + interval * 86400000).toISOString();
-  const node = db.prepare('SELECT mastery FROM node WHERE id = ?').get(card.node_id);
-  const mastery = Math.max(0, Math.min(1, (node?.mastery || 0) + (remembered ? 0.1 : -0.1)));
-  transaction(() => {
+  // 复习与作答必须走同一套证据账本，否则两条路径各改 mastery 会互相覆盖。
+  // 记忆卡不存题目 ID，难度取该节点最近一次作答的难度，没有则用认知层级。
+  const node = db.prepare('SELECT cognitive_level FROM node WHERE id = ?').get(card.node_id);
+  const recent = db.prepare(`SELECT q.difficulty FROM attempt a JOIN question q ON q.id = a.question_id
+    WHERE a.node_id = ? ORDER BY a.id DESC LIMIT 1`).get(card.node_id);
+  const difficulty = recent?.difficulty || node?.cognitive_level || 1;
+  const state = transaction(() => {
+    const ms = updateMasteryEvidence(card.node_id, remembered, difficulty, now());
     db.prepare('INSERT INTO review_slot (node_id, due_at, interval_days, ease) VALUES (?, ?, ?, ?) ON CONFLICT(node_id) DO UPDATE SET due_at = excluded.due_at, interval_days = excluded.interval_days, ease = excluded.ease')
       .run(card.node_id, due, interval, ease);
-    db.prepare('UPDATE node SET mastery = ? WHERE id = ?').run(mastery, card.node_id);
+    db.prepare('UPDATE node SET mastery = ? WHERE id = ?').run(ms.mastery, card.node_id);
+    return ms;
   });
-  json(res, 200, { ok: true, remembered, next_due: due, interval_days: interval, mastery });
+  json(res, 200, { ok: true, remembered, next_due: due, interval_days: interval,
+    mastery: state.mastery, mastery_level: state.level, mastery_label: state.label });
 };
 
 routes['POST /api/materials/:id/chat'] = async (req, res, m) => {
