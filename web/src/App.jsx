@@ -15,6 +15,7 @@ import Materials from './pages/Materials.jsx';
 import MaterialDetail from './pages/MaterialDetail.jsx';
 import Palace from './pages/Palace.jsx';
 import Settings from './pages/Settings.jsx';
+import Path from './pages/Path.jsx';
 
 // 极简 hash 路由（自用轻量，避免引入路由库）
 function useHashRoute() {
@@ -72,6 +73,7 @@ export default function App() {
   else if (pathname.startsWith('/learn/')) page = (
     <Learn domainId={pathname.split('/')[2]} focusNode={query.get('node')} focusQuestion={query.get('q')} mode={query.get('mode')} />
   );
+  else if (pathname.startsWith('/path/')) page = <Path domainId={pathname.split('/')[2]} />;
   else if (pathname.startsWith('/map/')) page = <MapPage domainId={pathname.split('/')[2]} />;
   else if (pathname === '/review') page = <Review />;
   else if (pathname === '/mistakes') page = <Mistakes />;
@@ -100,7 +102,7 @@ export default function App() {
           {TABS.map(t => (
             <button
               key={t.path}
-              className={`tab ${(pathname === t.path || (t.path === '/' && pathname.startsWith('/learn')) || (t.path === '/' && (pathname.startsWith('/domains') || pathname.startsWith('/building') || pathname.startsWith('/map'))) || (t.path === '/materials' && pathname.startsWith('/material/'))) ? 'active' : ''}`}
+              className={`tab ${(pathname === t.path || (t.path === '/' && pathname.startsWith('/learn')) || (t.path === '/' && (pathname.startsWith('/domains') || pathname.startsWith('/building') || pathname.startsWith('/map') || pathname.startsWith('/path'))) || (t.path === '/materials' && pathname.startsWith('/material/'))) ? 'active' : ''}`}
               onClick={() => navigate(t.path)}
             >
               <span className="ico">{t.ico}</span>

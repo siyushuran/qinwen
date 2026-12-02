@@ -15,6 +15,7 @@
 ## 已实现功能（覆盖方案 M0–M4 的资料与学情核心；TTS/ASR 未做）
 
 - 单用户访问密码（scrypt 哈希存储，Bearer Token 鉴权）
+- 子模板「先弄懂」（按领域开关，默认关闭）：8 张固定维度问题卡诊断起步 → 五级理解度路径 → 扶持逐步撤掉 → 迁移识别题 → 跳回原版练习。诊断卡、诊断结果、产物三张独立表，不写 mastery；出题作答复用原版接口，错题本与复习队列照旧
 - 资料库（M4）：粘贴文章/Markdown → 按标题切块 → 生成摘要、按资料拆清单、接地问答、资料出题
 - 自适应难度：题目页「🤖 自动」按真实作答定档（前 3 题试水，同档连对升档/连错降档，否则看近 10 题正确率）；手动点档位即退出自动
 - 跨领域组题：选主知识点 + 1~3 个关联知识点，按结构类比/方法迁移/边界对照/反例检验出题；关联节点只参与题干与解析，掌握度只记主节点
@@ -85,7 +86,23 @@ node server/cross-domain-test.mjs   # 跨领域组题：桥接提示词/缓存�
 
 # 部署后静态资源/健康检查验证
 node verify.js <目标地址> <web/dist路径> <结果输出路径>
+node server/path-test.mjs          # 子模板：独立账本 + 原版机制未破坏
 ```
+
+### 子模板「先弄懂」接口
+
+按领域开关，默认关闭。首页卡片点「开先弄懂」打开，关掉后行为回到原版。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/path/state/:id` | 开关状态、诊断卡、诊断结果、产物 |
+| POST | `/api/path/toggle/:id` | `{enabled}` |
+| POST | `/api/path/cards/:id` | 生成诊断卡，按内容哈希缓存，模型失败降级通用卡 |
+| POST | `/api/path/mark/:id` | 提交 8 张三级答案，返回起步层级 |
+| GET/POST | `/api/path/content/:id` | 五级产物 JSON 与迁移识别题，`?stage=N&kind=transfer` |
+| POST | `/api/path/artifact/:id` | 产物验收 `pass/patch/redo` |
+
+新增三张表 `diagnosis_card`、`diagnosis_mark`、`artifact`，都不写 mastery。领域表新增 `path_enabled` 列。出题作答仍走原版 `/api/questions` 与 `/api/attempts`。
 
 ## 访问方式
 

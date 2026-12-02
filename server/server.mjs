@@ -9,6 +9,34 @@ import net from 'node:net';
 import { promisify } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { scanGenerated } from './text-guard.mjs';
+
+// 生成后过一遍文案护栏。命中禁令就重写一次，再命中退回对应阶段的兜底文案。
+// 两轮都写不出干净文字是模型的问题，不让用户看到脏文案。
+async function generateCheckedText(gen, fields, maxRetry = 1) {
+  let out = await gen();
+  let issues = scanGenerated(out, fields);
+  for (let i = 0; i < maxRetry && issues.length; i++) {
+    out = await gen();
+    issues = scanGenerated(out, fields);
+  }
+  return { out, issues: issues.slice(0, 5) };
+}
+async function generateCardText(domain, ctx) {
+  const prompt = promptPathCards(domain.name, ctx.nodes, ctx.summary);
+  const make = async () => {
+    const parsed = JSON.parse(await llmChat([{ role: 'user', content: prompt }], { json: true, model: 'fast' }));
+    const raw = Array.isArray(parsed?.cards) ? parsed.cards : [];
+    return { cards: PATH_DIMENSIONS.map((dim, i) => {
+      const r = raw.find(x => Number(x?.idx) === i + 1) || {};
+      return { idx: i + 1, dimension: dim, question: text(r.question, 60).trim(), why: text(r.why, 60).trim() };
+    }) };
+  };
+  const { out, issues } = await generateCheckedText(make, ['question', 'why']);
+  if (issues.length) return { cards: PATH_FALLBACK_CARDS.map(([question, dimension], i) => ({ idx: i + 1, dimension, question, why: '' })), fallback: true };
+  const cards = out.cards.map((c, i) => ({ ...c, question: c.question || PATH_FALLBACK_CARDS[i][0] }));
+  return { cards, fallback: false };
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 3000;
@@ -201,6 +229,44 @@ ensureColumn('highlight', 'material_id', 'INT');
 ensureColumn('highlight', 'chunk_id', 'INT');
 ensureColumn('mastery_evidence', 'last_question_id', 'INT');
 ensureColumn('mastery_evidence', 'last_question_day', "TEXT DEFAULT ''");
+
+// 子模板「先弄懂」：诊断卡、诊断结果、阶段产物。这三张表独立存，
+// 任何一张都不写 mastery。掌握度仍只由 updateMasteryEvidence() 维护。
+db.exec(`
+CREATE TABLE IF NOT EXISTS diagnosis_card (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  domain_id INT NOT NULL,
+  content_hash TEXT NOT NULL DEFAULT '',
+  idx INT NOT NULL,
+  dimension TEXT NOT NULL DEFAULT '',
+  question TEXT NOT NULL DEFAULT '',
+  why TEXT NOT NULL DEFAULT '',
+  created_at TEXT,
+  UNIQUE(domain_id, content_hash, idx)
+);
+CREATE TABLE IF NOT EXISTS diagnosis_mark (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  domain_id INT NOT NULL,
+  content_hash TEXT NOT NULL DEFAULT '',
+  marks TEXT NOT NULL DEFAULT '[]',
+  start_stage INT NOT NULL DEFAULT 1,
+  updated_at TEXT,
+  UNIQUE(domain_id, content_hash)
+);
+CREATE TABLE IF NOT EXISTS artifact (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  domain_id INT NOT NULL,
+  stage INT NOT NULL,
+  kind TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'patch',
+  result TEXT NOT NULL DEFAULT '',
+  updated_at TEXT,
+  UNIQUE(domain_id, stage, kind)
+);
+`);
+// 领域级开关。关掉时前端不显示「先弄懂」入口，行为回到原版，不需要回滚部署。
+ensureColumn('domain', 'path_enabled', 'INTEGER DEFAULT 0');
 
 // ---------- 偏好与配置 ----------
 function getSetting(key, fallback = null) {
@@ -733,6 +799,86 @@ ${QUESTION_CRAFT_RULES}
 ${src ? `\n资料片段：\n${src.slice(0, 10000)}` : ''}`;
 }
 
+// ---------- 子模板「先弄懂」：W0 文案规则 + 提示词 ----------
+// 所有生成给用户看的文字都先过这一段。规则来自 human-writing 的讲人话要求。
+const PROMPT_W0 = `你写给用户看的每一句话，都当成在给一个聪明但完全不懂的人当面解释。
+用短句，一句话只说一件事，先说谁做了什么再补原因。用具体动作和结果，不用抽象名词替人做事。
+写完自己读一遍，读着像产品说明书或汇报就重写。
+不要写冒号提示、破折号、先立误解再推翻的说法、三项以上整齐排比、商业黑话和模型路标。
+资料没写的事不要补，没有来源的场景数字和原话不要编。说完就停，不要升华或重新概括。`;
+
+const PATH_DIMENSIONS = ['轮廓', '边界', '举例', '机制', '因果', '反例', '现实关联', '记忆'];
+
+// 模型不可用时降级用的通用诊断卡。措辞固定，答案三级自评也固定。
+// 题目里面向用户的字段。答案字母和数字编号不扫，避免误伤。
+const QUESTION_TEXT_FIELDS = ['stem', 'explanation', 'bridge', 'options'];
+
+// 子模板产物里所有面向用户的字段。护栏只扫这些，不碰坐标与编号。
+const PATH_TEXT_FIELDS = [
+  'title', 'caption', 'label', 'desc', 'question', 'why', 'answer',
+  'explain', 'note', 'reality', 'transfer', 'observe_low', 'observe_high', 'observe_mid',
+  'name', 'image', 'cue', 'stem',
+];
+
+const PATH_FALLBACK_CARDS = [
+  ['你能一句话说清它是干嘛的吗？', '轮廓'],
+  ['它跟最接近的旧东西有什么不一样？', '边界'],
+  ['你能举一个自己会用到的场景吗？', '举例'],
+  ['它的关键部件是怎么运作的？', '机制'],
+  ['你能说出某个结论为什么成立吗？', '因果'],
+  ['什么时候它会不管用？', '反例'],
+  ['它跟你日常生活有什么关系？', '现实关联'],
+  ['三天后你还能说出最关键的一点吗？', '记忆'],
+];
+
+function pathContentHash(domain) {
+  const nodes = db.prepare('SELECT id, name FROM node WHERE domain_id = ? ORDER BY id').all(domain.id);
+  const seed = `${domain.id}|${domain.name}|${nodes.map(n => `${n.id}:${n.name}`).join(',')}`;
+  return crypto.createHash('sha256').update(seed).digest('hex').slice(0, 16);
+}
+
+function promptPathCards(domainName, nodeNames, summary) {
+  return `${PROMPT_W0}
+你是学习诊断助手。领域 ${domainName}。已有知识点 ${nodeNames.slice(0, 24).join('、')}。资料摘要 ${summary || '无'}。
+下面 8 个诊断维度固定不变，不得增删或换序。
+${PATH_DIMENSIONS.map((d, i) => `${i + 1} ${d}`).join(' ')}。
+只输出这 8 个维度在「${domainName}」里各自该怎么问，格式为 {"cards":[{"idx":1,"dimension":"轮廓","question":"...","why":"..."}]}。
+question 不超过 25 字，用"你"提问，用本领域的词但不堆术语。why 不超过 30 字，说清这一步在诊断什么。
+不要生成答案选项，答案固定为"我大概知道／说不上来／完全没听过"三级自评。
+只输出 JSON。`;
+}
+
+function promptPathStage(stage, domainName, nodeNames, summary) {
+  const ctx = `领域 ${domainName}。知识点 ${nodeNames.slice(0, 20).join('、')}。资料摘要 ${summary || '无'}。`;
+  const base = `${PROMPT_W0}\n${ctx}\n只输出 JSON，不要解释文字。资料没写的内容不要编。`;
+  if (stage === 1) return `${base}
+做一张直觉图，格式为 {"scenes":[{"title":"...","caption":"...","shapes":[{"type":"rect|circle|line","x":0,"y":0,"w":80,"h":34,"r":16,"label":"...","x1":0,"y1":0,"x2":100,"y2":50}]}],"fill":{"idx":0,"answer":"..."}}。
+做 3 幕，大图少字，只用简单几何。caption 不超过 20 字。坐标用 0 到 440（x）和 0 到 200（y）。
+fill 是一道补全题，把最关键的一幕挖空一个词，answer 是那个词，不超过 8 字。不要生成答案选项。`;
+  if (stage === 2) return `${base}
+做一个微交互，格式为 {"label":"...","min":0,"max":100,"value":50,"observe_low":"...","observe_high":"...","observe_mid":"...","fill":{"question":"...","answer":"..."}}。
+label 是可拖动的量，三个观察结论各不超过 30 字，写清拖动后看到什么。fill 是一道补全题，answer 不超过 12 字。`;
+  if (stage === 3) return `${base}
+做一张因果图，格式为 {"nodes":[{"id":1,"label":"...","x":6,"y":20,"desc":"..."}],"edges":[[1,2]],"fill":{"node_id":1,"answer":"..."}}。
+节点 5 到 8 个，按因果顺序排。x 用 0 到 100，y 用 0 到 60。label 不超过 10 字，desc 不超过 50 字。
+fill 把最关键的一个节点标签挖空，answer 是那个标签。`;
+  if (stage === 4) return `${base}
+写一份极简笔记，格式为 {"note":"...","reality":"...","transfer":"...","fill":{"question":"...","answer":"..."}}。
+note 用短句，4 到 6 句，讲清它是什么和怎么运作。reality 回答一个外行最关心的现实问题。
+transfer 是一句话转述，不超过 40 字。fill 是一道补全题，answer 不超过 10 字。`;
+  return `${base}
+做三间记忆房，格式为 {"rooms":[{"name":"...","image":"...","cue":"...","answer":"..."}]}。
+每间房有具体位置、一件好记的物件、一条自测线索和一句答案。cue 不直接给答案。answer 不超过 40 字。`;
+}
+
+function promptPathTransfer(domainName, nodeNames, summary) {
+  return `${PROMPT_W0}
+领域 ${domainName}。知识点 ${nodeNames.slice(0, 20).join('、')}。资料摘要 ${summary || '无'}。
+出一道检验是否真懂的识别题，格式为 {"question":"...","answer":"...","explain":"..."}。
+题目要问"这道题和刚才哪一件事是同一种结构"，逼用户认出底层模式，不要考字面记忆。
+question 不超过 60 字，answer 不超过 20 字，explain 不超过 60 字。只输出 JSON。`;
+}
+
 // 记忆宫殿卡：位置 + 意象 + 主动检索，不直接给答案的线索卡
 function promptMemoryCard(nodeName, chunks) {
   const src = chunks.slice(0, 4).map(c => `[${c.idx}] ${c.heading}\n${c.content.slice(0, 700)}`).join('\n\n');
@@ -908,8 +1054,11 @@ function updateMasteryEvidence(nodeId, isCorrect, difficulty, createdAt, questio
   // 连续值映射到区间，保持对外兼容；等级决定下限，近期正确率在区间内微调
   const floor = { new: 0, learning: 0.18, familiar: 0.55, mastered: 0.82 }[level];
   const ceiling = { new: 0.17, learning: 0.54, familiar: 0.81, mastered: 1 }[level];
-  const mastery = Math.min(ceiling, floor + (ceiling - floor) * recentRate);
-  return { mastery: Math.round(mastery * 100) / 100, level, label: MASTERY_LABEL[level], streak, correct_count: correctCount, days: days.length, difficulties: diffs.length };
+  const mastery = Math.round(Math.min(ceiling, floor + (ceiling - floor) * recentRate) * 100) / 100;
+  // 唯一写入口：node.mastery 在这里落库，调用方不得再自己 UPDATE node SET mastery。
+  // 历史上记忆卡复习绕过证据表直接改 mastery，导致进度条与等级两张账互相覆盖。
+  db.prepare('UPDATE node SET mastery = ? WHERE id = ?').run(mastery, nodeId);
+  return { mastery, level, label: MASTERY_LABEL[level], streak, correct_count: correctCount, days: days.length, difficulties: diffs.length };
 }
 
 // 证据表是后加的，老库里已有作答但没有证据记录。启动时按时间顺序重放一次，
@@ -926,11 +1075,10 @@ function migrateMasteryFromHistory() {
   // 每个节点一个短事务，避免单个巨型事务长时间持有写锁阻塞服务
   for (const { node_id } of nodes) {
     transaction(() => {
-      let lastMastery = 0;
+      // updateMasteryEvidence 自带 node.mastery 落库，重放完最后一条即为最终值
       for (const r of rows.all(node_id)) {
-        lastMastery = updateMasteryEvidence(node_id, r.is_correct === 1, r.difficulty || 1, r.created_at, r.question_id || 0).mastery;
+        updateMasteryEvidence(node_id, r.is_correct === 1, r.difficulty || 1, r.created_at, r.question_id || 0);
       }
-      db.prepare('UPDATE node SET mastery = ? WHERE id = ?').run(lastMastery, node_id);
     });
     migrated++;
   }
@@ -1044,6 +1192,10 @@ function purgeNodes(domainId) {
   db.prepare('DELETE FROM mastery_evidence WHERE node_id IN (SELECT id FROM node WHERE domain_id = ?)').run(domainId);
   db.prepare('DELETE FROM progress WHERE domain_id = ?').run(domainId);
   db.prepare('DELETE FROM node WHERE domain_id = ?').run(domainId);
+  // 子模板三张表随领域一起清理，避免删领域后留下孤儿数据
+  db.prepare('DELETE FROM diagnosis_card WHERE domain_id = ?').run(domainId);
+  db.prepare('DELETE FROM diagnosis_mark WHERE domain_id = ?').run(domainId);
+  db.prepare('DELETE FROM artifact WHERE domain_id = ?').run(domainId);
 }
 // ---------- 外部题库导入（munger-kb → domain/node/question） ----------
 // 幂等：以 source_key 判定已存在对象；只增量补缺，绝不删除用户已有作答/进度。
@@ -1173,9 +1325,9 @@ const routes = {};
 // 健康检查
 routes['GET /api/health'] = (req, res) => json(res, 200, {
   ok: true, model_configured: modelAvailable(), time: now(),
-  build: '2026-12-02.2', advice_version: 2, polish_version: 2,
+  build: '2026-12-02.4', advice_version: 2, polish_version: 2,
   theory_version: 2, mastery_version: 2, interleave_version: 2, challenge_version: 2,
-  home_version: 1,
+  home_version: 1, path_version: 1,
 });
 
 // 鉴权
@@ -1806,8 +1958,13 @@ routes['POST /api/questions'] = async (req, res) => {
         : wantOrder
           ? promptMakeOrderQuestion(node.name, node.cognitive_level, difficulty, interests)
           : promptMakeQuestion(node.name, node.cognitive_level, difficulty, interests, avoidStems, framing);
-      const content = await llmChat([{ role: 'user', content: prompt }], { json: true });
-      const q = JSON.parse(content);
+      // 文案护栏：题干、选项、解析先过一遍禁令，命中就重写一次。
+      // 两轮都没写干净也保留这道题，别因为措辞问题让用户没题可做。
+      const makeQuestion = async () => JSON.parse(await llmChat([{ role: 'user', content: prompt }], { json: true }));
+      let q = await makeQuestion();
+      let wordIssues = scanGenerated(q, QUESTION_TEXT_FIELDS);
+      if (wordIssues.length) { q = await makeQuestion(); wordIssues = scanGenerated(q, QUESTION_TEXT_FIELDS); }
+      if (wordIssues.length) console.warn('[qingwen] 题目文案护栏两轮未通过，仍保留该题', wordIssues[0]?.field);
       // 模型输出不可信：结构、数量、长度都要校验后再落库
       if (!q || typeof q !== 'object' || typeof q.stem !== 'string' || !q.stem.trim()) throw new Error('invalid question');
       // 跨领域题必须说出「桥」是什么，且题干/解析/桥接说明里要真的出现关联知识点
@@ -1942,7 +2099,6 @@ routes['POST /api/attempts'] = async (req, res) => {
     const node = db.prepare('SELECT domain_id FROM node WHERE id = ?').get(q.node_id);
     const masteryState = updateMasteryEvidence(q.node_id, Boolean(isCorrect), q.difficulty, now(), q.id);
     const m = masteryState.mastery;
-    db.prepare('UPDATE node SET mastery = ? WHERE id = ?').run(m, q.node_id);
 
     // 间隔复习调度（简化 SRS：答对延长间隔，答错明天再练）
     const slot = db.prepare('SELECT * FROM review_slot WHERE node_id = ?').get(q.node_id);
@@ -2550,6 +2706,175 @@ routes['POST /api/materials/verify'] = async (req, res) => {
     covered: items.length > 0, sources_checked: sources.length });
 };
 
+// ---------- 子模板「先弄懂」接口 ----------
+// 这一组接口只读领域与节点，写诊断卡、诊断结果和产物三张独立表。
+// 出题和作答继续走原版 /api/questions 与 /api/attempts，这里不碰掌握度和任何原版账本。
+function pathDomain(id) {
+  const d = db.prepare('SELECT * FROM domain WHERE id = ?').get(intIn(id, 1, 2147483647, 0));
+  if (!d) throw new HttpError(404, '领域不存在');
+  return d;
+}
+function pathContext(domain) {
+  const nodes = db.prepare("SELECT name FROM node WHERE domain_id = ? AND status = 'active' ORDER BY id").all(domain.id).map(n => n.name);
+  let summary = '';
+  const m = db.prepare('SELECT summary FROM material WHERE domain_id = ? ORDER BY id LIMIT 1').get(domain.id);
+  if (m?.summary) {
+    try { summary = (JSON.parse(m.summary).points || []).slice(0, 6).join(' ') || ''; } catch { /* 摘要坏了就当没有 */ }
+  }
+  return { nodes, summary, hash: pathContentHash(domain) };
+}
+function loadPathState(domain) {
+  const ctx = pathContext(domain);
+  const cards = db.prepare('SELECT idx, dimension, question, why FROM diagnosis_card WHERE domain_id = ? AND content_hash = ? ORDER BY idx')
+    .all(domain.id, ctx.hash);
+  const mark = db.prepare('SELECT marks, start_stage FROM diagnosis_mark WHERE domain_id = ? AND content_hash = ?')
+    .get(domain.id, ctx.hash);
+  const artifacts = db.prepare('SELECT stage, kind, content, status, result, updated_at FROM artifact WHERE domain_id = ? ORDER BY stage, kind')
+    .all(domain.id).map(a => ({
+      stage: a.stage, kind: a.kind, status: a.status, result: a.result, updated_at: a.updated_at,
+      content: (() => { try { return JSON.parse(a.content); } catch { return {}; } })(),
+    }));
+  return {
+    enabled: Boolean(domain.path_enabled), hash: ctx.hash,
+    cards: cards.map(c => ({ idx: c.idx, dimension: c.dimension, question: c.question, why: c.why })),
+    mark: mark ? { marks: safeParseArray(mark.marks), start_stage: intIn(mark.start_stage, 1, 5, 1) } : null,
+    artifacts,
+  };
+}
+function safeParseArray(s) {
+  try { const a = JSON.parse(s); return Array.isArray(a) ? a : []; } catch { return []; }
+}
+
+routes['GET /api/path/state/:id'] = (req, res, m) => {
+  if (!authed(req)) return json(res, 401, { error: '未登录' });
+  json(res, 200, loadPathState(pathDomain(m.id)));
+};
+
+routes['POST /api/path/toggle/:id'] = async (req, res, m) => {
+  if (!authed(req)) return json(res, 401, { error: '未登录' });
+  const d = pathDomain(m.id);
+  const b = await readBody(req);
+  const enabled = b.enabled === true || b.enabled === 'true';
+  db.prepare('UPDATE domain SET path_enabled = ? WHERE id = ?').run(enabled ? 1 : 0, d.id);
+  json(res, 200, { ok: true, enabled });
+};
+
+routes['POST /api/path/cards/:id'] = async (req, res, m) => {
+  if (!authed(req)) return json(res, 401, { error: '未登录' });
+  limitOrThrow(req, 'path-generate', 20, 60 * 1000);
+  const d = pathDomain(m.id);
+  const ctx = pathContext(d);
+  const existing = db.prepare('SELECT idx, dimension, question, why FROM diagnosis_card WHERE domain_id = ? AND content_hash = ? ORDER BY idx').all(d.id, ctx.hash);
+  if (existing.length === PATH_DIMENSIONS.length) {
+    return json(res, 200, { cards: existing, fallback: false, cached: true, hash: ctx.hash });
+  }
+  let cards = PATH_FALLBACK_CARDS.map(([question, dimension], i) => ({ idx: i + 1, dimension, question, why: '' }));
+  let fallback = true;
+  if (modelAvailable()) {
+    try {
+      const out = JSON.parse(await llmChat([{ role: 'user', content: promptPathCards(d.name, ctx.nodes, ctx.summary) }], { json: true, model: 'fast' }));
+      const raw = Array.isArray(out?.cards) ? out.cards : [];
+      const cleaned = PATH_DIMENSIONS.map((dim, i) => {
+        const r = raw.find(x => Number(x?.idx) === i + 1) || {};
+        const q = text(r.question, 60).trim();
+        return { idx: i + 1, dimension: dim, question: q || PATH_FALLBACK_CARDS[i][0], why: text(r.why, 60).trim() };
+      });
+      // 文案护栏：生成的问法和理由过一遍禁令，命中就重写一次，仍命中退回通用卡
+      const guard = await generateCardText(d, ctx);
+      cards = guard.cards; fallback = guard.fallback;
+    } catch { /* 模型输出不合规就降级到通用卡 */ }
+  }
+  transaction(() => {
+    db.prepare('DELETE FROM diagnosis_card WHERE domain_id = ? AND content_hash = ?').run(d.id, ctx.hash);
+    for (const c of cards) {
+      db.prepare('INSERT INTO diagnosis_card (domain_id, content_hash, idx, dimension, question, why, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(d.id, ctx.hash, c.idx, c.dimension, c.question, c.why, now());
+    }
+  });
+  json(res, 200, { cards, fallback, cached: false, hash: ctx.hash });
+};
+
+routes['POST /api/path/mark/:id'] = async (req, res, m) => {
+  if (!authed(req)) return json(res, 401, { error: '未登录' });
+  const d = pathDomain(m.id);
+  const b = await readBody(req);
+  const marks = Array.isArray(b.marks) ? b.marks.slice(0, 8).map(v => ['clear', 'fuzzy', 'never'].includes(v) ? v : 'fuzzy') : [];
+  if (marks.length !== PATH_DIMENSIONS.length) return json(res, 400, { error: '需要答完 8 张问题卡' });
+  // 判级规则固定：权重 0/1/1.5，连续两张没听过额外降级
+  const w = x => x === 'clear' ? 0 : x === 'fuzzy' ? 1 : 1.5;
+  let streak = 0, penalty = 0;
+  for (const x of marks) { if (x === 'never') { streak++; if (streak >= 2) penalty++; } else streak = 0; }
+  const sum = (a, z) => marks.slice(a, z).reduce((t, x) => t + w(x), 0);
+  let stage = 4;
+  if (sum(0, 2) > 0 || penalty >= 2) stage = 1;
+  else if (sum(2, 5) > 0) stage = 2;
+  else if (sum(5, 7) > 0) stage = 3;
+  else if (w(marks[7]) > 0) stage = 5;
+  db.prepare(`INSERT INTO diagnosis_mark (domain_id, content_hash, marks, start_stage, updated_at) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(domain_id, content_hash) DO UPDATE SET marks = excluded.marks, start_stage = excluded.start_stage, updated_at = excluded.updated_at`)
+    .run(d.id, pathContentHash(d), JSON.stringify(marks), stage, now());
+  json(res, 200, { ok: true, start_stage: stage, marks });
+};
+
+routes['GET /api/path/content/:id'] = (req, res, m) => {
+  if (!authed(req)) return json(res, 401, { error: '未登录' });
+  const d = pathDomain(m.id);
+  const q = req._query || {};
+  const stage = intIn(q.stage, 1, 5, 1);
+  const kind = ['intuition', 'micro', 'causal', 'note', 'memory', 'transfer'].includes(q.kind) ? q.kind : 'stage';
+  const row = db.prepare('SELECT content, status, result, updated_at FROM artifact WHERE domain_id = ? AND stage = ? AND kind = ?')
+    .get(d.id, stage, kind);
+  if (row) {
+    let content = {}; try { content = JSON.parse(row.content); } catch { /* 空内容 */ }
+    return json(res, 200, { content, status: row.status, result: row.result, cached: true, updated_at: row.updated_at });
+  }
+  json(res, 200, { content: null, cached: false });
+};
+
+routes['POST /api/path/content/:id'] = async (req, res, m) => {
+  if (!authed(req)) return json(res, 401, { error: '未登录' });
+  limitOrThrow(req, 'path-generate', 20, 60 * 1000);
+  const d = pathDomain(m.id);
+  const b = await readBody(req);
+  const stage = intIn(b.stage, 1, 5, 1);
+  const kind = b.kind === 'transfer' ? 'transfer' : 'stage';
+  const ctx = pathContext(d);
+  const force = b.force === true || b.force === 'true';
+  const row = db.prepare('SELECT content FROM artifact WHERE domain_id = ? AND stage = ? AND kind = ?').get(d.id, stage, kind);
+  if (row && !force) return json(res, 200, { content: safeParseObject(row.content), cached: true });
+  if (!modelAvailable()) return json(res, 500, { error: '模型未配置：请先在设置页填写模型配置' });
+  const prompt = kind === 'transfer' ? promptPathTransfer(d.name, ctx.nodes, ctx.summary) : promptPathStage(stage, d.name, ctx.nodes, ctx.summary);
+  let content;
+  // 文案护栏：所有给用户看的字段过一遍禁令，命中就重写一次
+  try {
+    const make = async () => safeParseObject(await llmChat([{ role: 'user', content: prompt }], { json: true, model: 'fast' }));
+    const checked = await generateCheckedText(make, PATH_TEXT_FIELDS);
+    content = checked.out;
+  } catch { return json(res, 502, { error: '生成失败：模型输出不可用，请重试' }); }
+  if (!Object.keys(content).length) return json(res, 502, { error: '生成失败：内容为空，请重试' });
+  db.prepare(`INSERT INTO artifact (domain_id, stage, kind, content, status, updated_at) VALUES (?, ?, ?, ?, 'patch', ?)
+    ON CONFLICT(domain_id, stage, kind) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at`)
+    .run(d.id, stage, kind, JSON.stringify(content), now());
+  json(res, 200, { content, cached: false });
+};
+function safeParseObject(s) {
+  try { const o = JSON.parse(s); return o && typeof o === 'object' && !Array.isArray(o) ? o : {}; } catch { return {}; }
+}
+
+routes['POST /api/path/artifact/:id'] = async (req, res, m) => {
+  if (!authed(req)) return json(res, 401, { error: '未登录' });
+  const d = pathDomain(m.id);
+  const b = await readBody(req);
+  const stage = intIn(b.stage, 1, 5, 1);
+  const kind = ['stage', 'transfer'].includes(b.kind) ? b.kind : 'stage';
+  const status = ['pass', 'patch', 'redo'].includes(b.status) ? b.status : 'patch';
+  const result = text(b.result, 2000);
+  db.prepare(`INSERT INTO artifact (domain_id, stage, kind, content, status, result, updated_at) VALUES (?, ?, ?, '', ?, ?, ?)
+    ON CONFLICT(domain_id, stage, kind) DO UPDATE SET status = excluded.status, result = excluded.result, updated_at = excluded.updated_at`)
+    .run(d.id, stage, kind, status, result, now());
+  json(res, 200, { ok: true, stage, kind, status });
+};
+
 // 记忆宫殿复习卡：位置线索 → 自测线索 → 揭示答案 → 自评驱动既有 SRS
 routes['GET /api/memory-cards'] = (req, res) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
@@ -2627,7 +2952,6 @@ routes['POST /api/memory-cards/:id/review'] = async (req, res, m) => {
     const ms = updateMasteryEvidence(card.node_id, remembered, difficulty, now());
     db.prepare('INSERT INTO review_slot (node_id, due_at, interval_days, ease) VALUES (?, ?, ?, ?) ON CONFLICT(node_id) DO UPDATE SET due_at = excluded.due_at, interval_days = excluded.interval_days, ease = excluded.ease')
       .run(card.node_id, due, interval, ease);
-    db.prepare('UPDATE node SET mastery = ? WHERE id = ?').run(ms.mastery, card.node_id);
     return ms;
   });
   json(res, 200, { ok: true, remembered, next_due: due, interval_days: interval,
@@ -2828,6 +3152,7 @@ routes['GET /api/export'] = async (req, res) => {
 async function handleRequest(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = url.pathname;
+  req._query = Object.fromEntries(url.searchParams.entries());
 
   // 图片资料原图：限制在 DATA_DIR/uploads 内，路径越界直接拒绝
   if (pathname.startsWith('/uploads/')) {
