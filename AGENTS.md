@@ -13,6 +13,7 @@
 
 ## 架构
 - 单进程 Node：API + SSE + OpenAI 兼容模型抽象 + SQLite 单文件 + 静态托管 `web/dist`；SPA 兜底会把未知路径返回 index.html
+- 路由分层：`server/server.mjs` 负责装配与共享上下文，`server/routes/*.mjs` 只放 HTTP 层（鉴权、参数、事务边界），依赖由调用方注入，**模块不许反向 import server.mjs**（门禁 C13）。已拆出 `path`、`material`；资料对话（SSE）仍留在主文件
 - 数据：`server/data/qingwen.db`（WAL）；`material`/`material_chunk` 存文章快照与切块；`question`/`chat_turn`/`highlight` 带 `material_id`，题目与划线另有 `chunk_id`
 - 资料流：粘贴 Markdown 或图片 data URL → 标题切块（约 1200 字）→ 摘要/清单/出题/SSE 问答；中文双字词 + 英文词关键词召回，不引向量库；回答强制带引用编号，争议按「文章称」
 - 记忆卡：`memory_card` 按 node_id 唯一缓存；复习与作答共用证据账本
@@ -43,6 +44,7 @@
 | C10 | ID 参数不许用钳制的 `intIn` | intIn 钳制类 Bug 复发 3 次 |
 | C11 | 前端异步不许手写序号，统一走 `useRequestGuard` | 竞态复发 2 次（11-27、12-02） |
 | C12 | 模型输出不许直接 `JSON.parse`，必须走 `llmJson` | 模型输出不可信类 5 次 |
+| C13 | 路由模块不许反向 import `server.mjs` | 防止拆分后出现循环引用 |
 
 ## 部署（固定串，禁止临场发挥）
 1. 先提交并推送：**部署的必须是已入库的代码**，工作区脏或本地提交没推上去，NAS 拉到的就是旧代码

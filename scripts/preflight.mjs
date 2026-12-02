@@ -230,6 +230,19 @@ function checkModelOutput() {
   else add('PASS', 'C12', '模型输出统一走 llmJson');
 }
 
+// ---------- C13 路由模块不许反向依赖 server.mjs（否则就是循环引用） ----------
+function checkRouteBoundary() {
+  const dir = path.join(ROOT, 'server/routes');
+  if (!fs.existsSync(dir)) return add('SKIP', 'C13', '还没有拆分的路由模块');
+  const bad = [];
+  for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.mjs'))) {
+    const src = fs.readFileSync(path.join(dir, f), 'utf8');
+    if (/from\s+['"][^'"]*server\.mjs['"]/.test(src)) bad.push(f);
+  }
+  if (bad.length) add('FAIL', 'C13', '路由模块反向依赖 server.mjs', `${bad.join(', ')}；依赖应由调用方注入`);
+  else add('PASS', 'C13', `路由模块边界清晰（${fs.readdirSync(dir).filter(x => x.endsWith('.mjs')).length} 个模块）`);
+}
+
 // ---------- C8 回归测试 ----------
 function checkTests() {
   if (!FULL) return add('SKIP', 'C8', '未跑回归测试', '加 --full 运行全部 server/*-test.mjs');
@@ -258,6 +271,7 @@ checkDeployReady();
 checkIdParams();
 checkRequestGuard();
 checkModelOutput();
+checkRouteBoundary();
 checkTests();
 
 const width = Math.max(...results.map((r) => r.title.length));

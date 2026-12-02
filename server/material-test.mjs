@@ -132,6 +132,9 @@ try {
   const del = await call(`/api/materials/${materialId}`, { method: 'DELETE', token });
   assert(del.status === 200, '资料删除失败');
   console.log('MATERIAL OK: 资料入库/切块/摘要/清单/出题/问答/划线/通用导入全部通过');
+} catch (e) {
+  console.error("服务日志：", log.slice(-1200));
+  throw e;
 } finally {
   child.kill('SIGTERM');
   await new Promise(r => child.once('exit', r));
