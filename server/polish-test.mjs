@@ -35,7 +35,21 @@ async function run() {
         return reply({ facets: [{ name: '基础概念', points: [{ name: '概念甲', cognitive_level: 1 }] }] });
       }
       if (prompt.includes('校对练习题的文字编辑')) {
-        // 故意把选项文字全换了，正确答案仍在下标 0
+        // 按提示词里的原选项顺序逐条改写，答案落在原来的位置。
+        // 答案位置入库时已被配额重排过，mock 不能假设正确项永远在 A。
+        const rename = { '原始正确项': '改写后的正确项', '原始干扰一': '改写后的干扰一', '原始干扰二': '改写后的干扰二' };
+        const opts = [...prompt.matchAll(/^([A-F])\. (.+)$/gm)]
+          .map(([, letter, text]) => ({ letter, text: rename[text.trim()] || text.trim() }));
+        const originalAnswer = (prompt.match(/原正确答案：(.+)/)?.[1] || '').trim();
+        const pos = Math.max(0, opts.findIndex(o => o.text === (rename[originalAnswer] || originalAnswer)));
+        if (opts.length) {
+          return reply({
+            stem: '改写后的题干是什么？',
+            options: opts.map(o => o.text),
+            answer: opts[pos].letter,
+            explanation: '改写后的解析，讲的是原来的依据。',
+          });
+        }
         return reply({
           stem: '改写后的题干是什么？',
           options: ['改写后的正确项', '改写后的干扰一', '改写后的干扰二'],
@@ -95,7 +109,8 @@ async function run() {
     // 出题链路自动润色：生成后应立即调用润色，无需用户点按钮
     assert(prompts.some(p => p.includes('校对练习题的文字编辑')), '出题后自动调用润色');
     assert(q1.question.stem === '改写后的题干是什么？', '出题返回的题干已自动润色');
-    assert(q1.question.options[0] === '改写后的正确项', '出题返回的选项已自动润色');
+    // 选项顺序会按答案位置配额重排，这里只验证润色后的文本在选项里，不假设位置
+    assert(q1.question.options.includes('改写后的正确项'), '出题返回的选项已自动润色');
     assert(!('answer' in q1.question), '公开题目不带答案');
 
     // 手动润色接口仍可用于存量题目（批量脚本依赖）
