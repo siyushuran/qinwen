@@ -33,6 +33,14 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
   const [chat, setChat] = useState([]);
   const [chatInput, setChatInput] = useState('');
   const [streaming, setStreaming] = useState(false);
+  // 提示阶梯：1 只给线索（模型手上没有答案）/ 2 给一步关键线索 / 3 才允许说破。
+  // 默认停在 1，用户必须自己点「再给一点」，避免追问面板变成代答员。
+  const [hintLevel, setHintLevel] = useState(1);
+  const [stance, setStance] = useState(''); // 提问前先写自己的思路，作为批改依据
+  const [chatMode, setChatMode] = useState('hint'); // hint | feynman（我讲一遍，AI 只挑漏洞）
+  const resetChatState = () => {
+    setChat([]); setHintLevel(1); setStance(''); setChatMode('hint'); setChatInput('');
+  };
   const [theory, setTheory] = useState(null); // 当前知识点的理论卡，按需加载
   const [theoryOpen, setTheoryOpen] = useState(false);
   const theoryGuard = useRequestGuard(); // 切题时作废在途请求，旧响应不能覆盖新题的理论卡
@@ -71,7 +79,7 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
 
   const loadDomain = async () => {
     seenIdsRef.current = [];
-    setSelected(null); setOrderDraft([]); setResult(null); setErrorTags([]); setFollowups([]); setChat([]); setTagsSaved(false);
+    setSelected(null); setOrderDraft([]); setResult(null); setErrorTags([]); setFollowups([]); resetChatState(); setTagsSaved(false);
     setCrossConfig(null); setCrossOpen(false);
     try {
       const data = await api(`/api/domains/${domainId}`);
@@ -189,7 +197,7 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
       : null);
     cardHeightRef.current = questionCardRef.current?.offsetHeight || 0;
     setPhase('asking');
-    setSelected(null); setOrderDraft([]); setResult(null); setErrorTags([]); setFollowups([]); setChat([]); setTagsSaved(false);
+    setSelected(null); setOrderDraft([]); setResult(null); setErrorTags([]); setFollowups([]); resetChatState(); setTagsSaved(false);
     askStartRef.current = Date.now();
     // 没显式指定难度且开了自动调档时，先按该知识点的真实作答记录定档
     let useDiff = diff;
@@ -237,7 +245,7 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
         onSuccess: (data) => {
           setQuestion(data.question);
           resetTheory();
-          setSelected(null); setOrderDraft([]); setResult(null); setChat([]);
+          setSelected(null); setOrderDraft([]); setResult(null); resetChatState();
           askStartRef.current = Date.now();
           setPhase('ready');
           toast(`综合挑战 · ${data.primary.name} × ${data.related.name}`, 'ok');
@@ -293,21 +301,40 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
     } catch (e) { toast(e.message, 'err'); }
   };
 
-  const sendChat = async () => {
-    const text = chatInput.trim();
+  // opts: { text, level }。直接绑定 onClick 时会传事件对象，这里统一忽略。
+  const sendChat = async (opts) => {
+    const o = opts && typeof opts === 'object' && !opts.nativeEvent ? opts : {};
+    const text = (o.text ?? chatInput).trim();
     if (!text || streaming || !question) return;
+    const feynman = chatMode === 'feynman';
+    const level = feynman ? null : (o.level ?? hintLevel);
+    if (!feynman && level !== hintLevel) setHintLevel(level);
     const history = chat.map(c => ({ role: c.role, content: c.content }));
     const next = [...chat, { role: 'user', content: text }];
     setChat(next);
     setChatInput('');
     setStreaming(true);
     let acc = '';
+    const payload = { question_id: question.id, content: text, history, mode: feynman ? 'feynman' : 'hint' };
+    if (!feynman) {
+      payload.hint_level = level;
+      if (stance.trim()) payload.stance = stance.trim();
+    }
     await streamChat(
-      { question_id: question.id, content: text, history },
+      payload,
       (delta) => { acc += delta; setChat([...next, { role: 'assistant', content: acc }]); },
-      () => setStreaming(false),
+      () => {
+        setStreaming(false);
+        // 讲完一遍就退回普通追问，避免下一句又被当成讲解去诊断
+        if (feynman) setChatMode('hint');
+      },
       (e) => { setStreaming(false); toast(`追问失败：${e.message}`, 'err'); }
     );
+  };
+  // 提示升级：不给按钮就没法逐级放开，但每级都要用户自己点一次
+  const askHigherHint = () => {
+    if (streaming || hintLevel >= 3) return;
+    sendChat({ text: '再给我一点提示', level: hintLevel + 1 });
   };
 
   const chooseDifficulty = (d, fromAdvice = false) => {
@@ -622,7 +649,20 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
             {phase === 'done' && (
               <div className="mt12">
                 <div className="card tight" style={{ background: 'var(--surface-2)' }}>
-                  <p className="small mb8" style={{ fontWeight: 600, color: 'var(--ink-soft)' }}>💬 追问小问（苏格拉底式引导，不直接报答案）</p>
+                  <p className="small mb8" style={{ fontWeight: 600, color: 'var(--ink-soft)' }}>
+                    {chatMode === 'feynman' ? '🧠 我讲一遍（小问只挑漏洞，不替你讲）' : `💬 追问小问（${hintLevel === 1 ? '只给线索，不报答案' : hintLevel === 2 ? '给一步关键线索' : '已允许说破'}）`}
+                  </p>
+                  {chatMode === 'feynman' && (
+                    <p className="small muted mb8">用你自己的话把这个知识点讲一遍。讲不下去的地方，就是缺口。</p>
+                  )}
+                  {chatMode === 'hint' && chat.length === 0 && (
+                    <div className="mb8">
+                      <textarea className="input" rows={2} value={stance}
+                        placeholder="先写下你怎么想的、卡在哪（可不填，但填了小问会先批思路再给线索）"
+                        onChange={e => setStance(e.target.value)} disabled={streaming}
+                        style={{ width: '100%', resize: 'vertical' }} />
+                    </div>
+                  )}
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 260, overflowY: 'auto', padding: 2 }}>
                     {chat.map((c, i) => c.role === 'assistant' ? (
                       <Highlightable key={i} text={c.content} highlights={hlFor('chat', c.content)} meta={hlMeta('chat')} onAdded={onHlAdded}
@@ -635,11 +675,19 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
                   </div>
                   <div className="row mt12" style={{ gap: 8 }}>
                     <input className="input" style={{ flex: 1 }} value={chatInput}
-                      placeholder="问点什么…（Enter 发送）"
+                      placeholder={chatMode === 'feynman' ? '我要讲的是…（Enter 发送）' : '问点什么…（Enter 发送）'}
                       onChange={e => setChatInput(e.target.value)}
                       onKeyDown={e => { if (e.key === 'Enter') sendChat(); }} disabled={streaming} />
                     <button className="btn primary" onClick={sendChat} disabled={streaming || !chatInput.trim()}>发送</button>
                   </div>
+                  {chatMode === 'feynman' && (
+                    <button className="btn sm mt8" onClick={() => setChatMode('hint')}>取消讲解，回到追问</button>
+                  )}
+                  {chatMode === 'hint' && hintLevel < 3 && chat.some(c => c.role === 'assistant') && (
+                    <button className="btn sm mt8" onClick={askHigherHint} disabled={streaming}>
+                      🔓 再给一点提示（升到第 {hintLevel + 1} 级）
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -654,6 +702,10 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
             {/* 快捷操作 */}
             {phase === 'done' && (
               <div className="row mt12" style={{ gap: 8, flexWrap: 'wrap' }}>
+                <button className="btn sm grow" onClick={() => {
+                  setChatMode('feynman');
+                  toast('用你自己的话讲一遍，讲不下去的地方就是缺口', '');
+                }}>🧠 我讲一遍</button>
                 <button className="btn sm grow" onClick={nextSimilar}>出个类似的</button>
                 <button className="btn sm grow" onClick={nextNew}>同层换新</button>
                 <button className="btn sm grow" onClick={skip}>换个方向</button>

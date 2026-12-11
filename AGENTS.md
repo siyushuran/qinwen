@@ -6,7 +6,7 @@
 ## 命令
 - 后端：`cd server && PORT=3000 node server.mjs`（依赖 Node 24 内置 `node:sqlite`；本机 Node 22，线上 node:24-alpine，以线上为准）
 - 前端：`cd web && npm install && npm run dev`；`npm run build` 产出 `web/dist/`（被 .gitignore 忽略，不进 Git），由后端同进程托管
-- 测试（临时库 + 模拟模型，不影响线上）：`server/*-test.mjs`，共 19 套，`--full` 会全部跑
+- 测试（临时库 + 模拟模型，不影响线上）：`server/*-test.mjs`，共 20 套，`--full` 会全部跑
 - 存量题答案位置重排：`node server/shuffle-answers.mjs --dry-run` 先看分布，去掉 `--dry-run` 才写库（先备份 DB 三件套）
 - 答案位置巡检：`node server/verify-answer-order.mjs`（exit 0 才算达标；单选每位置 15%~35%，判断 35%~65%）
 - 门禁：`node scripts/preflight.mjs`（秒级）；`--full` 追加全部回归；`--bump YYYY-MM-DD.N` 同步版本水印
@@ -27,6 +27,7 @@
 - 跨领域题：`question.related_node_ids`/`bridge_type`/`bridge`；缓存按主节点+难度+关联组合+桥接方式隔离；主节点独占记账
 - 学习路径子模板：`/path/:id`，`domain.path_enabled` 开关，`diagnosis_card`/`diagnosis_mark`/`artifact` 三张表独立，不写 mastery
 - 划线收藏：`highlight.source` 是白名单常量（`HIGHLIGHT_SOURCES`）；来源决定「能否回到原处高亮」，题目内的按 `question_id` 匹配，理论卡按 `node_id`（同节点共用一份卡）、资料片段按 `material_id + chunk_id` 匹配。未知来源直接 400，不许静默降级
+- 追问分档：`/api/chat` 的 `mode`（hint/feynman）+ `hint_level`（1~3）决定 promptChat 注入多少信息——1 级不下发答案与解析，2 级禁止说破，3 级才摊牌；费曼模式收走答案只做诊断。**约束放在服务端，不要退回到只靠一句「不要直接给答案」的文案**
 
 ## 三条不变式
 1. **单一写入口**：`node.mastery` 只能在 `updateMasteryEvidence()` 内落库。任何新功能（复习、挑战、诊断、产物）都不许自己 `UPDATE node SET mastery`，否则两条路径互相覆盖（H1 事故）。同理，等级只看 `mastery_evidence`，不要另建一套计数。

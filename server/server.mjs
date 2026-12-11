@@ -232,6 +232,9 @@ ensureColumn('question', 'bridge_type', "TEXT DEFAULT ''");
 ensureColumn('question', 'bridge', "TEXT DEFAULT ''");
 ensureColumn('chat_turn', 'material_id', 'INT');
 ensureColumn('chat_turn', 'source_chunk_ids', "TEXT DEFAULT '[]'");
+// 追问分「提示 / 讲解」两种，提示还带等级：只为回看时能分清哪次是几级提示
+ensureColumn('chat_turn', 'kind', "TEXT DEFAULT 'hint'");
+ensureColumn('chat_turn', 'hint_level', 'INT');
 ensureColumn('highlight', 'material_id', 'INT');
 ensureColumn('highlight', 'chunk_id', 'INT');
 ensureColumn('mastery_evidence', 'last_question_id', 'INT');
@@ -693,16 +696,61 @@ function promptExplain(question, userAnswer, isCorrect, theory = '') {
 {"judged":"对/错","explanation":"讲解：先点明对错，再讲清知识点本身，语气像朋友聊天，不要应试腔","followups":["建议的追问方向1","建议的追问方向2"]}`;
 }
 
-function promptChat(question, history, nickname = '小问') {
+// 提示阶梯：不是三档语气，是三档信息量。
+// L1 连正确答案都不交给模型，模型客观上无法抄答案；L2 给了答案但禁止说破；
+// L3 才允许摊牌。用户必须自己按「再给一点」逐级开门，默认停在 L1。
+const HINT_LEVELS = [1, 2, 3];
+const FEYNMAN_MAX = 2000;
+
+function promptChat(question, history, nickname = '小问', opts = {}) {
+  const level = intIn(opts.hintLevel, 1, 3, 1);
+  const stance = text(opts.stance, 500).trim();
+  const feynman = text(opts.feynmanText, FEYNMAN_MAX).trim();
   const ctx = history.slice(-8).map(h => `${h.role === 'user' ? '用户' : '老师'}：${h.content}`).join('\n');
-  return `你是陪练老师「${nickname || '小问'}」。用户正在练习这道题：
+  const ans = question.type === 'order' ? parseOrderAnswer(question.answer).join(' → ') : question.answer;
+  const head = `你是陪练老师「${nickname || '小问'}」。用户正在练习这道题：
 题干：${question.stem}
-选项：${(question.options || []).join(' / ')}
- 正确答案：${question.type === 'order' ? parseOrderAnswer(question.answer).join(' → ') : question.answer}
- 讲解：${question.explanation}
+选项：${(question.options || []).join(' / ')}`;
+
+  // 费曼关：用户来讲，你只诊断。全程不给正确答案，逼他把自己的理解摊开。
+  if (feynman) {
+    return `${head}
+用户现在要用自己的话讲这个知识点。他交出来的是自己的理解，不是你的复述。
+要求：
+- 判断他讲的东西能不能撑住这类题的结论：讲清了哪一步，哪一步是空转；
+- 指出含糊或跳步时，直接引用他原话里的片段，不要替他补话；
+- 最多追问 2 个问题，追的是他没想清楚的地方，不是刁难；
+- 最后列 1~3 条缺口，每条一句话，说清缺了哪一环；
+- 不要重写他的解释，不要用"很好""不错"开场，不要给正确答案。
+直接输出回复内容，不要 JSON。
+用户讲解：
+${feynman}`;
+  }
+
+  const stanceBlock = stance
+    ? `\n用户提问前先写下了自己的思路：\n${stance}\n先回应这段思路：哪一步成立、哪一步断了，再往下讲。他的思路错了就直接说错在哪，不要绕开。\n`
+    : '';
+  const ladder = level === 1
+    ? `现在只允许给第一级提示，规则是硬的：
+- 你手上没有这题的答案和解析，也不许自己推断出结论告诉用户；不许出现"应该选""答案是""所以正确的是"这类句子；
+- 只能做三件事：反问一句、指出该往哪个方向看、给一个他能自己动手检验的小动作；
+- 篇幅 120 字以内。`
+    : level === 2
+      ? `现在允许给第二级提示：你拿到了答案，但不许说破。
+- 禁止说出正确选项原文，禁止写"选 X""答案是"，禁止复述解析里的结论句；
+- 只给一步关键线索：该盯哪个条件、该先排除哪个干扰项、或者该先算哪一步；
+- 留最后一步让他自己走完。篇幅 150 字以内。`
+      : `现在允许摊牌（第三级）：可以说出答案和原因。
+- 但仍要接在他自己的思路后面讲：先说他的思路差在哪一环，再说正确路径为什么成立；
+- 不要只报答案，要把"为什么其他选项不成立"讲一句。篇幅 200 字以内。`;
+  // 一级提示把答案与解析整段拿掉：不是让模型「别说」，而是让它「不知道」。
+  const answerBlock = level >= 2 ? `\n 正确答案：${ans}\n 讲解：${question.explanation}` : '';
+  return `${head}${answerBlock}
+${stanceBlock}
 历史对话：
 ${ctx}
-请回答用户的追问。要求：苏格拉底式引导，不直接甩答案，先从用户思路出发，逐步给线索；语气亲切自然，篇幅控制在 150 字以内。直接输出回复内容，不要 JSON。`;
+${ladder}
+语气像朋友聊天，不要应试腔。直接输出回复内容，不要 JSON。`;
 }
 
 // ---------- 资料处理：结构化切块 + 轻量关键词召回（零额外依赖） ----------
@@ -1412,7 +1460,7 @@ const routes = {};
 // 健康检查
 routes['GET /api/health'] = (req, res) => json(res, 200, {
   ok: true, model_configured: modelAvailable(), time: now(),
-  build: '2026-12-02.10', advice_version: 2, polish_version: 2,
+  build: '2026-12-10.1', advice_version: 2, polish_version: 2,
   theory_version: 2, mastery_version: 2, interleave_version: 2, challenge_version: 2,
   home_version: 1, path_version: 1,
 });
@@ -2758,11 +2806,17 @@ routes['POST /api/chat'] = async (req, res) => {
   if (!q) return json(res, 404, { error: '题目不存在' });
   const content = text(b.content, 2000);
   if (!content.trim()) fail(400, '追问内容不能为空');
+  // 两种模式：hint（追问要提示，默认停在 1 级）/ feynman（用户讲，AI 只诊断）
+  const mode = b.mode === 'feynman' ? 'feynman' : 'hint';
+  const hintLevel = intIn(b.hint_level, 1, 3, 1);
+  const stance = text(b.stance, 500).trim();
+  const kind = mode === 'feynman' ? 'feynman' : 'hint';
   const history = (Array.isArray(b.history) ? b.history : []).slice(-8).map(h => ({
     role: h && h.role === 'user' ? 'user' : 'assistant',
     content: text(h && h.content, 1000),
   })).filter(h => h.content);
-  db.prepare('INSERT INTO chat_turn (question_id, role, content, ts) VALUES (?, ?, ?, ?)').run(q.id, 'user', content, now());
+  db.prepare('INSERT INTO chat_turn (question_id, role, content, ts, kind, hint_level) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(q.id, 'user', content, now(), kind, mode === 'feynman' ? null : hintLevel);
 
   if (!modelAvailable()) return json(res, 500, { error: '模型未配置：请先在设置页填写模型配置' });
   const abort = new AbortController();
@@ -2772,7 +2826,7 @@ routes['POST /api/chat'] = async (req, res) => {
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no',
   });
-  res.write(`data: ${JSON.stringify({ role: 'assistant', content: '' })}\n\n`);
+  res.write(`data: ${JSON.stringify({ role: 'assistant', content: '', mode, hint_level: mode === 'feynman' ? null : hintLevel })}\n\n`);
   chatStreams++;
   let reader = null;
   let aborted = false;
@@ -2783,7 +2837,10 @@ routes['POST /api/chat'] = async (req, res) => {
     try { reader?.cancel?.(); } catch { /* 客户端断开 */ }
   });
   try {
-    const stream = await llmChat([{ role: 'user', content: promptChat(q, history, getSetting('nickname') || '小问') }], { stream: true, signal: abort.signal });
+    const prompt = promptChat(q, history, getSetting('nickname') || '小问', {
+      hintLevel, stance, feynmanText: mode === 'feynman' ? content : '',
+    });
+    const stream = await llmChat([{ role: 'user', content: prompt }], { stream: true, signal: abort.signal });
     let full = '';
     reader = stream.getReader();
     const decoder = new TextDecoder();
@@ -2817,7 +2874,8 @@ routes['POST /api/chat'] = async (req, res) => {
     sseBuf += decoder.decode();
     if (!aborted && sseBuf.trim()) emitFrame(sseBuf);
     if (!aborted) {
-      db.prepare('INSERT INTO chat_turn (question_id, role, content, ts) VALUES (?, ?, ?, ?)').run(q.id, 'assistant', full, now());
+      db.prepare('INSERT INTO chat_turn (question_id, role, content, ts, kind, hint_level) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(q.id, 'assistant', full, now(), kind, mode === 'feynman' ? null : hintLevel);
       res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
       res.end();
     }
