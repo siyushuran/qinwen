@@ -540,33 +540,57 @@ function difficultySpec(d) {
 
 // 题型轮换（不落库）：每档 2~3 种主题型，用该知识点同档已出题数做种子轮转。
 // 低档原理题、中档真实场景、高档才允许类比，避免模型每次都挑最省事的比喻。
+// kind 标出这道题是理论题还是实践题：framingFor 先按题类筛过再轮换，题类与题型不会互相打架。
 const FRAMINGS = {
   1: [
-    { key: 'principle', spec: '原理直问：问这条规律本身说了什么、关键条件与构成是什么。题干只陈述知识本身，不套故事、场景或比方。' },
-    { key: 'concept', spec: '术语对应与事实辨认：给出准确描述或术语，问对应关系；选项差异清楚，不需要推理。' },
+    { key: 'principle', kind: 'theory', spec: '原理直问：问这条规律本身说了什么、关键条件与构成是什么。题干只陈述知识本身，不套故事、场景或比方。' },
+    { key: 'concept', kind: 'theory', spec: '术语对应与事实辨认：给出准确描述或术语，问对应关系；选项差异清楚，不需要推理。' },
+    { key: 'case-recognize', kind: 'practice', spec: '真实情形辨认：题干用一两句话说清一个真实发生的简单情形（工作、生活或学习里常见的情况），问这里说的是哪个概念、术语或哪条规律。只做辨认，不需要推理；情形要真实常见，不编造数据或出处，不打比方。' },
   ],
   2: [
-    { key: 'principle', spec: '原理解释：换一种准确说法问「为什么/机制是什么」，不套故事；干扰项是相似但含义不同的表述。' },
-    { key: 'boundary', spec: '概念辨析：考这条原理的适用范围或与其他概念的边界，问「什么情况下成立/不成立」。' },
+    { key: 'principle', kind: 'theory', spec: '原理解释：换一种准确说法问「为什么/机制是什么」，不套故事；干扰项是相似但含义不同的表述。' },
+    { key: 'boundary', kind: 'theory', spec: '概念辨析：考这条原理的适用范围或与其他概念的边界，问「什么情况下成立/不成立」。' },
+    { key: 'case-explain', kind: 'practice', spec: '真实情形解释：题干给一个简短的真实情形，问为什么会这样、背后的机制或依据是什么。选项是相似但含义不同的解释，不需要多步推理，不打比方。' },
   ],
   3: [
-    { key: 'scenario', spec: '真实场景应用：题干给一个真实可验证的具体情形，必须用到本知识点才能判断或选择。不要为了像而打比方，不得虚构名人名言或实验结论。' },
-    { key: 'misconception', spec: '误区判断：围绕最常见的错误理解设问，让真懂的人才能识别哪里错了。可用简短真实例子，但不作比喻。' },
+    { key: 'scenario', kind: 'practice', spec: '真实场景应用：题干给一个真实可验证的具体情形，必须用到本知识点才能判断或选择。不要为了像而打比方，不得虚构名人名言或实验结论。' },
+    { key: 'misconception', kind: 'theory', spec: '误区判断：围绕最常见的错误理解设问，让真懂的人才能识别哪里错了。可用简短真实例子，但不作比喻。' },
   ],
   4: [
-    { key: 'causal', spec: '因果与结构拆解：题干含复合条件，要拆解因果链或结构层次，选项含只对一半的强干扰项。不要用比喻代替推理。' },
-    { key: 'boundary', spec: '边界与权衡：问两个条件冲突时如何取舍、何时该用何时不该用，必须排除似是而非的选项。' },
+    { key: 'causal', kind: 'theory', spec: '因果与结构拆解：题干含复合条件，要拆解因果链或结构层次，选项含只对一半的强干扰项。不要用比喻代替推理。' },
+    { key: 'boundary', kind: 'theory', spec: '边界与权衡：问两个条件冲突时如何取舍、何时该用何时不该用，必须排除似是而非的选项。' },
+    { key: 'case-decide', kind: 'practice', spec: '真实情形决策：题干给一个带多个约束的真实情形，要权衡之后判断该怎么做或结果会怎样。选项含只对一半的强干扰项，必须排除与权衡；不要用比喻代替推理。' },
   ],
   5: [
-    { key: 'transfer', spec: '跨域迁移：把原理用到一个新领域的具体问题，考识别隐含结构；不要只换个说法。' },
-    { key: 'counterexample', spec: '反例检验：给一个看似合理的推断，问哪个事实能推翻它，识别隐含前提。' },
-    { key: 'analogy', spec: '结构类比：唯一允许打比方的题型——两件事表面无关但内部结构同构，要指出对应关系；比方必须贴切且能映射回原理。' },
+    { key: 'transfer', kind: 'practice', spec: '跨域迁移：把原理用到一个新领域的具体问题，考识别隐含结构；不要只换个说法。' },
+    { key: 'counterexample', kind: 'theory', spec: '反例检验：给一个看似合理的推断，问哪个事实能推翻它，识别隐含前提。' },
+    { key: 'analogy', kind: 'practice', spec: '结构类比：唯一允许打比方的题型——两件事表面无关但内部结构同构，要指出对应关系；比方必须贴切且能映射回原理。' },
   ],
 };
-function framingFor(difficulty, count) {
-  const list = FRAMINGS[difficulty] || FRAMINGS[1];
-  return list[Math.max(0, count) % list.length];
+// 不传 kind 时保持旧行为（整档轮换），综合挑战等老调用点不受影响。
+function framingFor(difficulty, count, kind = null) {
+  const all = FRAMINGS[difficulty] || FRAMINGS[1];
+  const picked = kind ? all.filter(f => f.kind === kind) : all;
+  const pool = picked.length ? picked : all;
+  return pool[Math.max(0, count) % pool.length];
 }
+
+// ---------- 题类配比：理论题七成、实践题三成 ----------
+// 理论题考知识点本身（定义、原理、辨析、边界、因果、误区）；实践题先给真实情形，必须把知识点用起来才能答。
+// 种子用「该知识点已出题总数」（跨难度合计），取模 10 的第 3/6/9 位出实践题，其余出理论题：
+// 每 10 道题固定 7 理论 3 实践，确定性、可复算，不靠随机数。
+// 自动穿插占的是同一计数器的 0/1/2 位（见 POST /api/questions），两个窗口错开，
+// 所以自动穿插出来的跨章节题不会同时被要求做成实践题，两条配比各管一件事。
+const PRACTICE_SLOTS = [3, 6, 9];
+function kindFor(totalCount) {
+  const slot = ((Math.floor(Number(totalCount) || 0) % 10) + 10) % 10;
+  return PRACTICE_SLOTS.includes(slot) ? 'practice' : 'theory';
+}
+const KIND_SPECS = {
+  theory: '理论题：考知识点本身。定义、原理、术语对应、概念辨析、适用边界、因果结构、常见误区都算。题干直接说要问的知识，不依赖具体情形，不套故事。',
+  practice: '实践题：题干先给一个真实、可验证的具体情形（工作、生活或学习里会真的发生的情况），答案要靠把这个知识点用起来才能得出，比如判断、计算、选方案或预测结果。真实情形不是比喻，不要打比方，不要编造数据、出处或实验结论。推理负荷仍按上面的难度档要求；题类要求优先于难度档里「不设场景」的限制。',
+};
+const kindLine = (kind) => (kind && KIND_SPECS[kind] ? `\n【本题题类】${KIND_SPECS[kind]}\n` : '');
 const framingLine = (framing) => framing
   ? `\n【本课题型】${framing.key}：${framing.spec}\n题型要求优先于泛泛的「生活化」；真实场景指可验证的实际情形，不等于比喻。`
   : '';
@@ -574,13 +598,13 @@ const sceneOf = (interests) => interests
   ? `，可融入这些兴趣场景（只作真实背景，不要打比方）：${interests}`
   : '';
 
-function promptMakeQuestion(nodeName, level, difficulty, interests, avoidStems = [], framing = null) {
+function promptMakeQuestion(nodeName, level, difficulty, interests, avoidStems = [], framing = null, kind = null) {
   const scene = sceneOf(interests);
   const avoid = avoidStems.length
     ? `\n避免与这些已出过的题目重复（换角度、换问法）：\n${avoidStems.map((s, i) => `${i + 1}. ${s}`).join('\n')}`
     : '';
   return `你是一位出题老师。请围绕知识点「${nodeName}」（认知层级 ${level}）出一道题${scene}。${avoid}
-难度要求：${difficultySpec(difficulty)}${framingLine(framing)}
+难度要求：${difficultySpec(difficulty)}${framingLine(framing)}${kindLine(kind)}
 必须严格按该档位出题，同时遵守本课题型：不同档位在推理步数与干扰项强度上要有明显差别，不得只是把题干换个说法；不要为了"生动"把原理套进比喻里。认知层级是知识点本身的属性，难度档由上面的要求决定。
 ${QUESTION_CRAFT_RULES}
 输出严格 JSON（不要 markdown）：
@@ -611,7 +635,7 @@ function bridgeTypeOf(v, difficulty = 3, count = 0) {
   return list[Math.max(0, count) % list.length];
 }
 
-function promptBridgeQuestion(primary, related, level, difficulty, interests, bridgeType, avoidStems = [], framing = null) {
+function promptBridgeQuestion(primary, related, level, difficulty, interests, bridgeType, avoidStems = [], framing = null, kind = null) {
   const relDesc = related.map((n, i) =>
     `${i + 1}. 「${n.name}」${n.domain_name ? `（领域：${n.domain_name}）` : ''}（认知层级 ${n.cognitive_level || 1}）`).join('\n');
   const scene = sceneOf(interests);
@@ -624,7 +648,7 @@ function promptBridgeQuestion(primary, related, level, difficulty, interests, br
 【关联知识点（考场/工具）】
 ${relDesc}
 【桥接方式】${BRIDGE_TYPES[bridgeType]}
-难度要求：${difficultySpec(difficulty)}${framingLine(framing)}
+难度要求：${difficultySpec(difficulty)}${framingLine(framing)}${kindLine(kind)}
 
 硬性要求：
 - 关联知识点必须参与解题：它是情境、工具、类比对象或反例来源，不能只是并列出现；只靠主知识点或只靠关联知识点都应该答不对。
@@ -913,10 +937,10 @@ ${src.slice(0, 12000)}`;
 - 用正常中文讲清楚，不写口号和空话，不套比喻。`;
 }
 
-function promptMaterialQuestion(nodeName, level, difficulty, chunks, interests, framing = null) {
+function promptMaterialQuestion(nodeName, level, difficulty, chunks, interests, framing = null, kind = null) {
   const picked = chunks.slice(0, 6).map(c => `[${c.idx}] ${c.heading}\n${c.content.slice(0, 900)}`).join('\n\n');
   return `你是一位出题老师。请只根据资料，围绕知识点「${nodeName}」（认知层级 ${level}）出一道题${sceneOf(interests)}。
-难度要求：${difficultySpec(difficulty)}${framingLine(framing)}
+难度要求：${difficultySpec(difficulty)}${framingLine(framing)}${kindLine(kind)}
 严格按该档位和本课题型出题，不同档位在推理步数与干扰项强度上要有明显差别；不要用比喻代替资料里的原理解释。
 ${QUESTION_CRAFT_RULES}
 输出严格 JSON（不要 markdown）：
@@ -1555,8 +1579,9 @@ const routes = {};
 // 健康检查
 routes['GET /api/health'] = (req, res) => json(res, 200, {
   ok: true, model_configured: modelAvailable(), time: now(),
-  build: '2026-12-23.2', advice_version: 2, polish_version: 2,
+  build: '2026-12-23.3', advice_version: 2, polish_version: 2,
   theory_version: 2, mastery_version: 2, interleave_version: 2, challenge_version: 2,
+  kind_mix_version: 1, kind_mix: 'theory7:practice3',
   home_version: 1, path_version: 1,
   // 部署自证：模块指纹 + 文件清单（verify.js 据此重算比对）
   modules_hash: MODULES_HASH, modules: MODULE_FILES,
@@ -2162,19 +2187,21 @@ routes['POST /api/questions'] = async (req, res) => {
   const wantOrder = b.type === 'order';
   // 题型/桥接轮换种子：同节点同档已出题数（不落库，读现有题库即可）
   const framingCount = db.prepare('SELECT COUNT(*) AS n FROM question WHERE node_id = ? AND difficulty = ?').get(node.id, difficulty).n;
+  // 题类配比（理论 7 : 实践 3）与自动穿插共用「该知识点已出题总数」这一个种子：跨难度合计、不落库、读现有题库即可。
+  const totalCount = db.prepare('SELECT COUNT(*) AS n FROM question WHERE node_id = ?').get(node.id).n;
+  const kind = kindFor(totalCount);
   // 自动穿插：七三配比混入其他章节的知识点，复用桥接机制练「该用哪个方法」的辨析。
   // 用出题数做确定性种子，避免随机导致同一知识点反复抽到同一道；显式指定关联节点时完全尊重用户。
   const interleave = b.interleave !== false && b.interleave !== 'false';
   // 只有完全没传关联节点才自动穿插；传了但无效的必须报错，不能被静默替换
   if (interleave && rawRelated.length === 0 && !wantOrder) {
-    const total = db.prepare('SELECT COUNT(*) AS n FROM question WHERE node_id = ?').get(node.id).n;
-    if (total % 10 < 3) {
+    if (totalCount % 10 < 3) {
       const candidates = db.prepare(`SELECT n.id FROM node n
         WHERE n.domain_id = ? AND n.status = 'active' AND n.parent_id IS NOT NULL
           AND (n.parent_id IS NOT ? OR ? IS NULL) AND n.id <> ?
         ORDER BY n.id`).all(node.domain_id, node.parent_id, node.parent_id, node.id);
       if (candidates.length) {
-        const picked = candidates[total % candidates.length];
+        const picked = candidates[totalCount % candidates.length];
         relatedIds = [picked.id].sort((x, y) => x - y);
       }
     }
@@ -2190,7 +2217,7 @@ routes['POST /api/questions'] = async (req, res) => {
   } else if (rawRelated.length) {
     return json(res, 400, { error: '关联知识点不可用（不能与主知识点相同）' });
   }
-  const framing = framingFor(difficulty, framingCount);
+  const framing = framingFor(difficulty, framingCount, kind);
   const bridgeType = relatedNodes.length ? bridgeTypeOf(b.bridge_type, difficulty, framingCount) : '';
   if (wantOrder && relatedNodes.length) return json(res, 400, { error: '排序题暂不支持跨领域组题' });
   const relKey = JSON.stringify(relatedIds);
@@ -2219,10 +2246,10 @@ routes['POST /api/questions'] = async (req, res) => {
         : [];
       const interests = getSetting('interests') || '';
       const prompt = relatedNodes.length
-        ? promptBridgeQuestion({ name: node.name }, relatedNodes, node.cognitive_level, difficulty, interests, bridgeType, avoidStems, framing)
+        ? promptBridgeQuestion({ name: node.name }, relatedNodes, node.cognitive_level, difficulty, interests, bridgeType, avoidStems, framing, kind)
         : wantOrder
           ? promptMakeOrderQuestion(node.name, node.cognitive_level, difficulty, interests)
-          : promptMakeQuestion(node.name, node.cognitive_level, difficulty, interests, avoidStems, framing);
+          : promptMakeQuestion(node.name, node.cognitive_level, difficulty, interests, avoidStems, framing, kind);
       // 文案护栏：题干、选项、解析先过一遍禁令，命中就重写一次。
       // 两轮都没写干净也保留这道题，别因为措辞问题让用户没题可做。
       // 结构或语义不合格则交给 llmJson 重试一次，仍不合格按出题失败处理。
@@ -2273,6 +2300,11 @@ routes['POST /api/questions'] = async (req, res) => {
       // 润色失败回退原文，保证出题本身不会因为文字润色而失败。
       const forPolish = { type, stem: q.stem, options, answer, explanation: q.explanation, bridge };
       const polished = await autoPolish(forPolish, node.name, relatedNodes);
+      // 题类写进 prompt_ver：配比是不是真的七三开，直接查库就能核对，不用回放出题日志
+      const verBase = relatedNodes.length
+        ? `${PROMPT_VER}-bridge-${bridgeType}-${kind}`
+        : wantOrder ? `${PROMPT_VER}-order` : `${PROMPT_VER}-${kind}`;
+      const ver = polished !== forPolish ? `${verBase}-polish` : verBase;
       const ordered = arrangeForStore({
         type,
         options: polished.options,
@@ -2280,8 +2312,6 @@ routes['POST /api/questions'] = async (req, res) => {
         stem: polished.stem,
         explanation: polished.explanation,
       });
-      const verBase = relatedNodes.length ? `${PROMPT_VER}-bridge-${bridgeType}` : wantOrder ? PROMPT_VER + '-order' : PROMPT_VER;
-      const ver = polished !== forPolish ? `${verBase}-polish` : verBase;
       row = transaction(() => {
         const r = db.prepare(`INSERT INTO question (node_id, type, difficulty, stem, options, answer, explanation,
           model, prompt_ver, created_at, related_node_ids, bridge_type, bridge)
@@ -2709,7 +2739,7 @@ routes['GET /api/highlights/export'] = (req, res) => {
 // ---------- 资料（M4）：快照 → 切块 → 摘要 / 清单 / 出题 / 接地问答 ----------
 // 资料库路由已拆到 routes/material.mjs；loadMaterial 仍被资料对话复用
 const materialApi = registerMaterialRoutes(routes, {
-  db, json, authed, readBody, text, intIn, idIn, idReq, now, transaction, limitOrThrow, modelAvailable, llmChat, llmJson, invalidOutput, retrieveChunks, cleanTags, normalizeQuestion, publicQuestion, answerIndex, parseOrderAnswer, autoPolish, mentionsNode, promptMaterialSummarize, promptMaterialList, promptMaterialQuestion, promptMakeQuestion, promptMakeOrderQuestion, promptBridgeQuestion, promptCrossVerify, promptImageDescribe, promptExplain, framingFor, applyPolishedText, scanGenerated, safeParseObject, contentHash, fail, parseTags, splitMaterial, getSetting, parseModelJson, llmConfig, PROMPT_VER, DATA_DIR, arrangeForStore, countDomainData,
+  db, json, authed, readBody, text, intIn, idIn, idReq, now, transaction, limitOrThrow, modelAvailable, llmChat, llmJson, invalidOutput, retrieveChunks, cleanTags, normalizeQuestion, publicQuestion, answerIndex, parseOrderAnswer, autoPolish, mentionsNode, promptMaterialSummarize, promptMaterialList, promptMaterialQuestion, promptMakeQuestion, promptMakeOrderQuestion, promptBridgeQuestion, promptCrossVerify, promptImageDescribe, promptExplain, framingFor, kindFor, applyPolishedText, scanGenerated, safeParseObject, contentHash, fail, parseTags, splitMaterial, getSetting, parseModelJson, llmConfig, PROMPT_VER, DATA_DIR, arrangeForStore, countDomainData,
 });
 const { loadMaterial, materialPublic } = materialApi;
 

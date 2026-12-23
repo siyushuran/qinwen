@@ -25,6 +25,7 @@
 - 自适应难度：`/api/difficulty/advice` 查 `attempt`+`question`，前 3 题定档、同档连对升/连错降、本知识点样本不足时回退领域累计
 - 学情：`/api/stats` 的 `weak_nodes` 按知识点聚合；`/api/review` 按逾期 + 薄弱度 + 近 7 天错次排序
 - 跨领域题：`question.related_node_ids`/`bridge_type`/`bridge`；缓存按主节点+难度+关联组合+桥接方式隔离；主节点独占记账
+- 题类配比：生成题目按理论 7 : 实践 3 轮换（`kindFor`，种子是该知识点已出题总数，取模 10 的 3/6/9 位出实践题，与自动穿插占的 0/1/2 位错开）；题类写进 `prompt_ver`（`-theory`/`-practice`），配比直接查库核对。排序题与综合挑战不参与配比，`framingFor` 不传题类时保持旧轮换
 - 学习路径子模板：`/path/:id`，`domain.path_enabled` 开关，`diagnosis_card`/`diagnosis_mark`/`artifact` 三张表独立，不写 mastery
 - 划线收藏：`highlight.source` 是白名单常量（`HIGHLIGHT_SOURCES`）；来源决定「能否回到原处高亮」，题目内的按 `question_id` 匹配，理论卡按 `node_id`（同节点共用一份卡）、资料片段按 `material_id + chunk_id` 匹配。未知来源直接 400，不许静默降级
 - 追问分档：`/api/chat` 的 `mode`（hint/feynman）+ `hint_level`（1~3）决定 promptChat 注入多少信息——1 级不下发答案与解析，2 级禁止说破，3 级才摊牌；费曼模式收走答案只做诊断。**约束放在服务端，不要退回到只靠一句「不要直接给答案」的文案**

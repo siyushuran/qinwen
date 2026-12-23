@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 // 资料对话（SSE 流式）仍留在 server.mjs，避免把流式处理混进来。
 export function registerMaterialRoutes(routes, ctx) {
   const {
-    db, json, authed, readBody, text, intIn, idIn, idReq, now, transaction, limitOrThrow, modelAvailable, llmChat, llmJson, invalidOutput, retrieveChunks, cleanTags, normalizeQuestion, publicQuestion, answerIndex, parseOrderAnswer, autoPolish, mentionsNode, promptMaterialSummarize, promptMaterialList, promptMaterialQuestion, promptMakeQuestion, promptMakeOrderQuestion, promptBridgeQuestion, promptCrossVerify, promptImageDescribe, promptExplain, framingFor, applyPolishedText, scanGenerated, safeParseObject, contentHash, fail, parseTags, splitMaterial, getSetting, parseModelJson, llmConfig, PROMPT_VER, DATA_DIR, arrangeForStore, countDomainData,
+    db, json, authed, readBody, text, intIn, idIn, idReq, now, transaction, limitOrThrow, modelAvailable, llmChat, llmJson, invalidOutput, retrieveChunks, cleanTags, normalizeQuestion, publicQuestion, answerIndex, parseOrderAnswer, autoPolish, mentionsNode, promptMaterialSummarize, promptMaterialList, promptMaterialQuestion, promptMakeQuestion, promptMakeOrderQuestion, promptBridgeQuestion, promptCrossVerify, promptImageDescribe, promptExplain, framingFor, kindFor, applyPolishedText, scanGenerated, safeParseObject, contentHash, fail, parseTags, splitMaterial, getSetting, parseModelJson, llmConfig, PROMPT_VER, DATA_DIR, arrangeForStore, countDomainData,
   } = ctx;
 
 function loadMaterial(id) {
@@ -251,9 +251,11 @@ routes['POST /api/materials/:id/questions'] = async (req, res, m) => {
     try {
       const wantOrder = b.type === 'order';
       const framingCount = db.prepare('SELECT COUNT(*) AS n FROM question WHERE node_id = ? AND difficulty = ?').get(node.id, difficulty).n;
+      // 题类配比用该知识点已出题总数做种子；本批每插入一题计数就前进一格，批量出题同样守住七三开
+      const kind = kindFor(db.prepare('SELECT COUNT(*) AS n FROM question WHERE node_id = ?').get(node.id).n);
       const prompt = wantOrder
         ? promptMakeOrderQuestion(node.name, node.cognitive_level, difficulty, interests, picked)
-        : promptMaterialQuestion(node.name, node.cognitive_level, difficulty, picked, interests, framingFor(difficulty, framingCount + i));
+        : promptMaterialQuestion(node.name, node.cognitive_level, difficulty, picked, interests, framingFor(difficulty, framingCount + i, kind), kind);
       // 批量出题，单道失败跳过即可，不回炉重试（否则一轮变两轮）；结构校验统一走 llmJson
       const q = await llmJson([{ role: 'user', content: prompt }], {
         tries: 1,
@@ -281,7 +283,7 @@ routes['POST /api/materials/:id/questions'] = async (req, res, m) => {
       const row = transaction(() => {
         const r = db.prepare('INSERT INTO question (node_id, type, difficulty, stem, options, answer, explanation, model, prompt_ver, created_at, source_key, source_url, source_type, material_id, chunk_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
           .run(node.id, type, difficulty, ordered.stem.slice(0, 1000), JSON.stringify(ordered.options), ordered.answer,
-            typeof ordered.explanation === 'string' ? ordered.explanation.slice(0, 4000) : '', llmConfig().chat_model, PROMPT_VER + (wantOrder ? '-order' : '-material-v1'), now(),
+            typeof ordered.explanation === 'string' ? ordered.explanation.slice(0, 4000) : '', llmConfig().chat_model, PROMPT_VER + (wantOrder ? '-order' : `-material-v1-${kind}`), now(),
             `article://material/${material.id}/q/${crypto.randomBytes(8).toString('hex')}`, material.source_url || '', 'material', material.id, chunk?.id || null);
         return Number(r.lastInsertRowid);
       });
