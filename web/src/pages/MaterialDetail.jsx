@@ -49,14 +49,32 @@ export default function MaterialDetail({ materialId }) {
     } catch (e) { toast(e.message, 'err'); }
     finally { setBusy(''); }
   };
-  const build = async () => {
+  const build = async (confirmReplace = false) => {
     setBusy('build');
+    let r;
     try {
-      const r = await api(`/api/materials/${materialId}/build`, { method: 'POST', body: JSON.stringify({ domain_name: material.title, level: '没学过' }) });
-      toast('知识清单已生成', 'ok');
-      navigate(`/building/${r.domain_id}`);
-    } catch (e) { toast(e.message, 'err'); }
-    finally { setBusy(''); }
+      r = await api(`/api/materials/${materialId}/build`, {
+        method: 'POST',
+        body: JSON.stringify({
+          domain_name: material.title, level: '没学过',
+          ...(confirmReplace ? { confirm_replace: true } : {}),
+        }),
+      });
+    } catch (e) {
+      setBusy('');
+      // 复用已关联领域时后端返回 409：重建会清空该领域的学习记录，必须用户点头才继续
+      if (e.status === 409 && !confirmReplace) {
+        const p = e.data?.purged || {};
+        const ok = confirm(`这份资料已关联领域。重新拆解会清空该领域的 ${p.question || 0} 道题、${p.attempt || 0} 条作答、${p.mistake || 0} 条错题和复习计划，无法恢复。确定继续？`);
+        if (ok) return build(true);
+        return;
+      }
+      toast(e.message, 'err');
+      return;
+    }
+    setBusy('');
+    toast('知识清单已生成', 'ok');
+    navigate(`/building/${r.domain_id}`);
   };
   const genQuestions = async (type) => {
     setBusy(type === 'order' ? 'order' : 'questions');
@@ -109,7 +127,7 @@ export default function MaterialDetail({ materialId }) {
         </div>
         <div className="row mt12" style={{ gap: 8, flexWrap: 'wrap' }}>
           <button className="btn sm" onClick={genSummary} disabled={!!busy}>{busy === 'summary' ? '生成中…' : '生成摘要'}</button>
-          <button className="btn sm" onClick={build} disabled={!!busy}>{busy === 'build' ? '拆解中…' : '按资料拆清单'}</button>
+          <button className="btn sm" onClick={() => build()} disabled={!!busy}>{busy === 'build' ? '拆解中…' : '按资料拆清单'}</button>
           <button className="btn sm" onClick={genCards} disabled={!!busy || !material.domain_id}>{busy === 'cards' ? '生成中…' : '生成记忆卡'}</button>
           <span className="row" style={{ gap: 6 }}>
             <input className="input" style={{ width: 70, padding: '8px' }} type="number" min={1} max={20} value={count}

@@ -50,6 +50,21 @@ const PORT = process.env.PORT || 3000;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const WEB_DIR = process.env.WEB_DIR || path.join(__dirname, '..', 'web', 'dist');
 
+// 部署自证：随 server.mjs 一起跑的模块也要有指纹。
+// 只比 build 水印时，NAS 上传成旧的 routes/ 或 option-order.mjs 是看不出来的。
+// verify.js 用同一套算法（每个「相对名 + 文件字节」依次喂进 sha256，取前 16 位）重算比对，
+// 文件列表以 /api/health 返回的为准，避免两边各维护一份清单。
+const MODULE_FILES = ['server.mjs', 'option-order.mjs', 'text-guard.mjs', 'routes/path.mjs', 'routes/material.mjs'];
+function modulesFingerprint(dir = __dirname) {
+  const h = crypto.createHash('sha256');
+  for (const f of MODULE_FILES) {
+    h.update(f);
+    try { h.update(fs.readFileSync(path.join(dir, f))); } catch { h.update('missing'); }
+  }
+  return h.digest('hex').slice(0, 16);
+}
+const MODULES_HASH = modulesFingerprint();
+
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const DB_PATH = path.join(DATA_DIR, 'qingwen.db');
 const db = new DatabaseSync(DB_PATH);
@@ -331,6 +346,18 @@ function modelAvailable() {
 function isLoopbackIp(ip) {
   return ip === '::1' || /^127\./.test(ip) || ip === '0:0:0:0:0:0:0:1';
 }
+// Base URL 白名单：改 Base URL 是「把 API Key 发到别处」的唯一入口，必须收口。
+// 空名单 = 除本机回环外一律不许改；存量的地址继续可用（避免升级即断服），但会打一条警告。
+const LLM_ALLOWED_HOSTS = (process.env.LLM_ALLOWED_HOSTS || '')
+  .split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+function hostAllowed(host) {
+  const h = String(host || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return false;
+  return LLM_ALLOWED_HOSTS.some(a => (a.startsWith('*.') ? h.endsWith(a.slice(1)) : a === h));
+}
+function isLoopbackHost(host) {
+  return host === 'localhost' || isLoopbackIp(host);
+}
 function isPrivateIp(ip) {
   const v4 = ip.startsWith('::ffff:') ? ip.slice(7) : ip;
   if (/^10\./.test(v4) || /^192\.168\./.test(v4) || /^172\.(1[6-9]|2\d|3[01])\./.test(v4)) return true;
@@ -339,7 +366,8 @@ function isPrivateIp(ip) {
   return false;
 }
 // 原则：密钥只发给可验证的公网 HTTPS 端点；本地 Ollama 等回环 HTTP 例外，禁止跳转到内网。
-async function checkBaseUrl(raw) {
+// enforceAllowlist=false 只给「读存量配置」的调用路径用，避免升级后模型直接不可用。
+async function checkBaseUrl(raw, { enforceAllowlist = true } = {}) {
   if (!raw) return '';
   if (typeof raw !== 'string' || raw.length > 300) fail(400, 'Base URL 不合法');
   let u;
@@ -347,6 +375,10 @@ async function checkBaseUrl(raw) {
   if (u.protocol !== 'https:' && u.protocol !== 'http:') fail(400, '仅支持 http/https 地址');
   if (u.username || u.password || u.hash) fail(400, 'Base URL 不合法');
   const host = u.hostname.replace(/^\[|\]$/g, '');
+  // 白名单在解析 DNS 之前先判：不在名单里的主机连解析都不做
+  if (enforceAllowlist && !isLoopbackHost(host) && !hostAllowed(host)) {
+    fail(400, `Base URL 主机不在白名单内：把 ${host} 加进 LLM_ALLOWED_HOSTS（多个用逗号分隔）后重启再改`);
+  }
   let addrs;
   if (net.isIP(host)) addrs = [host];
   else {
@@ -361,9 +393,17 @@ async function checkBaseUrl(raw) {
   }
   return u.toString().replace(/\/+$/, '');
 }
-// 历史脏配置在调用时再校验一次，错误文案保持通用
+// 历史脏配置在调用时再校验一次，错误文案保持通用。
+// 存量地址不在白名单里时继续可用（不因升级断服），但必须让人看见。
+let warnedHost = '';
 async function assertModelEndpoint(raw) {
-  try { await checkBaseUrl(raw); } catch { throw new Error('模型地址不安全，请在设置页检查 Base URL'); }
+  try { await checkBaseUrl(raw, { enforceAllowlist: false }); } catch { throw new Error('模型地址不安全，请在设置页检查 Base URL'); }
+  let host = '';
+  try { host = new URL(raw).hostname.toLowerCase().replace(/^\[|\]$/g, ''); } catch { host = ''; }
+  if (host && !isLoopbackHost(host) && !hostAllowed(host) && warnedHost !== host) {
+    warnedHost = host;
+    console.warn(`[qingwen] 模型地址 ${host} 不在 LLM_ALLOWED_HOSTS 白名单内（存量配置，继续可用）；要换地址请先把它加进白名单`);
+  }
 }
 
 // 模型并发闸门：避免高频调用打满上游和本机资源
@@ -474,6 +514,7 @@ const QUESTION_CRAFT_RULES = `
 - 干扰项要对应真实的常见错法，比如概念混淆、符号漏掉、张冠李戴，不要一眼就假凑数的项。不要用"以上都对""以上都不对"。
 - 场景只在解题确实要用时才出现。不要为了生动堆砌无关细节，不要编造数据、出处、名言或实验结果。
 - 解析先给结论，再用两三句讲清依据。不要复述题干，不要写"综上所述"式的空话。
+- 解析里不要用 A/B/C/D 指代选项，直接引用选项原文；选项顺序会被系统重排，用字母一定会指错。
 `;
 
 function promptBuildList(domainName, levelDesc) {
@@ -621,6 +662,7 @@ ${QUESTION_CRAFT_RULES}
 - 不改变考点，不增加新信息，不改动正确答案的含义。选项的数量和顺序保持不变，第几个选项仍是什么含义就还在第几个。
 - 选项长度尽量拉齐，别让正确答案明显更长。干扰项保持是真实的常见错法。
 - 解析仍要讲清原来的依据，语气像人说话，两三句即可。
+- 解析里不要出现 A/B/C/D 这类字母指代，改成直接引用选项原文。
 ${q.type === 'judge' ? '- 判断题选项固定为「正确」「错误」，原样保留。\n' : ''}${q.type === 'order' ? '- 排序题的选项是步骤，改写后仍是同一组步骤，只是说法更顺。\n' : ''}
 输出严格 JSON（不要 markdown）：
 {"stem":"改写后的题干","options":["选项A文字","选项B文字"],"answer":"${q.type === 'order' ? '["选项原文1","选项原文2"]' : 'A'}","explanation":"改写后的解析"}
@@ -1131,16 +1173,17 @@ function updateMasteryEvidence(nodeId, isCorrect, difficulty, createdAt, questio
   try { days = JSON.parse(prev.correct_days || '[]'); } catch { days = []; }
   try { diffs = JSON.parse(prev.correct_difficulties || '[]'); } catch { diffs = []; }
   try { recent = JSON.parse(prev.recent_results || '[]'); } catch { recent = []; }
-  // 用本地日历日而非 UTC 日期：UTC+8 的用户凌晨作答不该被算成前一天
-  const stamp = new Date(createdAt || now());
-  const day = `${stamp.getFullYear()}-${String(stamp.getMonth() + 1).padStart(2, '0')}-${String(stamp.getDate()).padStart(2, '0')}`;
-  const qid = intIn(questionId, 0, 2147483647, 0);
+  // 跨天判定统一走 localDayKey，别处不要再自己拼日期
+  const day = localDayKey(createdAt);
+  // 内部 ID 不钳制：0 表示记忆卡复习（不参与同题去重），其余必须是正整数
+  const qid = Number.isInteger(questionId) && questionId > 0 ? questionId : 0;
   // 同一道题同一天重复提交只计一次，防止刷次数把等级顶上去
   const duplicate = qid > 0 && prev.last_question_id === qid && prev.last_question_day === day;
   const d = intIn(difficulty, 1, 5, 1);
   const correctCount = prev.correct_count + (isCorrect && !duplicate ? 1 : 0);
   const wrongCount = prev.wrong_count + (!isCorrect && !duplicate ? 1 : 0);
-  const streak = isCorrect ? prev.streak + 1 : 0;
+  // 连击同样受同题同日去重约束：重复提交同一题不能把 streak 刷上去，答错仍然清零
+  const streak = isCorrect ? (duplicate ? prev.streak : prev.streak + 1) : 0;
   if (isCorrect && !duplicate) {
     if (!days.includes(day)) days.push(day);
     if (!diffs.includes(d)) diffs.push(d);
@@ -1268,11 +1311,48 @@ function json(res, code, data, headers = {}) {
   res.end(body);
 }
 function now() { return new Date().toISOString(); }
+// 「哪一天」只有一个定义：按服务端本地时区取日历日。
+// 容器必须设 TZ（见 docker-compose.yml），否则本地日等于 UTC 日，凌晨作答会被算成前一天。
+function localDayKey(ts) {
+  const d = ts instanceof Date ? ts : new Date(ts || now());
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
 
-// 滑动窗口限流：按「分组 + 连接来源 IP」计数，匿名接口和模型接口都需要
+// ---------- 客户端身份：限流键只在信任边界上取 ----------
+// 直连时用 socket 地址；反代后面所有客户端共用一个 socket 地址，
+// 不认 XFF 就等于全局限流（8 次失败登录就能把真实用户锁 10 分钟）。
+// 只信任 TRUSTED_PROXIES 里列出的对端转发的 XFF，否则客户端可以伪造 XFF 绕过限流。
+const TRUSTED_PROXIES = (process.env.TRUSTED_PROXIES || '')
+  .split(',').map(s => s.trim()).filter(Boolean);
+const normalizeIp = (ip) => String(ip || '').replace(/^::ffff:/, '').replace(/^\[|\]$/g, '');
+function isTrustedProxy(ip) {
+  const v = normalizeIp(ip);
+  return TRUSTED_PROXIES.some(t => normalizeIp(t) === v);
+}
+function clientKey(req) {
+  const peer = normalizeIp(req.socket?.remoteAddress);
+  if (!isTrustedProxy(peer)) return peer || 'unknown';
+  // 取最右侧第一个不在信任列表里的地址：中间的跳都是我们自己的反代
+  const chain = String(req.headers['x-forwarded-for'] || '')
+    .split(',').map(s => normalizeIp(s.trim())).filter(Boolean);
+  for (let i = chain.length - 1; i >= 0; i--) if (!isTrustedProxy(chain[i])) return chain[i];
+  return normalizeIp(req.headers['x-real-ip']) || chain[0] || peer || 'unknown';
+}
+// 自诊断：把「后端到底看到什么」打出来（最多 5 种形态），用来确认反代有没有透传 XFF
+const seenPeerShapes = new Set();
+function logPeerShapeOnce(req) {
+  if (seenPeerShapes.size >= 5) return;
+  const peer = normalizeIp(req.socket?.remoteAddress);
+  const shape = `${peer}|${req.headers['x-forwarded-for'] ? 'xff' : '-'}|${req.headers['x-real-ip'] ? 'xrealip' : '-'}|${isTrustedProxy(peer) ? 'trusted' : 'untrusted'}`;
+  if (seenPeerShapes.has(shape)) return;
+  seenPeerShapes.add(shape);
+  console.log(`[qingwen] 限流键来源：对端=${peer || '未知'} XFF=${req.headers['x-forwarded-for'] || '(无)'} X-Real-IP=${req.headers['x-real-ip'] || '(无)'} 信任该对端=${isTrustedProxy(peer)}`);
+}
+
+// 滑动窗口限流：按「分组 + 客户端身份」计数，匿名接口和模型接口都需要
 const rateBuckets = new Map();
 function allow(req, group, max, windowMs) {
-  const key = `${group}:${req.socket.remoteAddress || 'unknown'}`;
+  const key = `${group}:${clientKey(req)}`;
   const t = Date.now();
   const hits = (rateBuckets.get(key) || []).filter(x => x > t - windowMs);
   if (hits.length >= max) { rateBuckets.set(key, hits); return false; }
@@ -1287,14 +1367,18 @@ function limitOrThrow(req, group, max, windowMs) {
   if (!allow(req, group, max, windowMs)) fail(429, '请求过于频繁，请稍后再试');
 }
 async function readBody(req, limit = 1e6) {
-  let raw = '';
+  // 必须按字节收齐再整体解码：逐片 toString 会把跨分片的多字节字符（中文）截成 U+FFFD，
+  // 资料正文会静默损坏且没有任何报错。
+  const chunks = [];
+  let size = 0;
   for await (const chunk of req) {
-    raw += chunk;
-    if (raw.length > limit) fail(413, '请求内容过大');
+    size += chunk.length;
+    if (size > limit) fail(413, '请求内容过大');
+    chunks.push(chunk);
   }
-  if (!raw) return {};
+  if (!size) return {};
   let parsed;
-  try { parsed = JSON.parse(raw); } catch { fail(400, '请求格式错误'); }
+  try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { fail(400, '请求格式错误'); }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) fail(400, '请求格式错误');
   return parsed;
 }
@@ -1325,6 +1409,17 @@ function purgeNodes(domainId) {
   db.prepare('DELETE FROM diagnosis_card WHERE domain_id = ?').run(domainId);
   db.prepare('DELETE FROM diagnosis_mark WHERE domain_id = ?').run(domainId);
   db.prepare('DELETE FROM artifact WHERE domain_id = ?').run(domainId);
+}
+// 重建/删除前先数一遍会被清掉的东西：只要有用户数据，就不许静默删。
+// 「破坏性」的定义也只写在这一处，路由只判断 total > 0。
+function countDomainData(domainId) {
+  const one = (sql) => db.prepare(sql).get(domainId).n;
+  const question = one('SELECT COUNT(*) AS n FROM question WHERE node_id IN (SELECT id FROM node WHERE domain_id = ?)');
+  const attempt = one('SELECT COUNT(*) AS n FROM attempt WHERE node_id IN (SELECT id FROM node WHERE domain_id = ?)');
+  const mistake = one('SELECT COUNT(*) AS n FROM mistake WHERE node_id IN (SELECT id FROM node WHERE domain_id = ?)');
+  const evidence = one('SELECT COUNT(*) AS n FROM mastery_evidence WHERE node_id IN (SELECT id FROM node WHERE domain_id = ?)');
+  const slot = one('SELECT COUNT(*) AS n FROM review_slot WHERE node_id IN (SELECT id FROM node WHERE domain_id = ?)');
+  return { question, attempt, mistake, evidence, slot, total: question + attempt + mistake + evidence + slot };
 }
 // ---------- 外部题库导入（munger-kb → domain/node/question） ----------
 // 幂等：以 source_key 判定已存在对象；只增量补缺，绝不删除用户已有作答/进度。
@@ -1460,9 +1555,14 @@ const routes = {};
 // 健康检查
 routes['GET /api/health'] = (req, res) => json(res, 200, {
   ok: true, model_configured: modelAvailable(), time: now(),
-  build: '2026-12-10.1', advice_version: 2, polish_version: 2,
+  build: '2026-12-23.2', advice_version: 2, polish_version: 2,
   theory_version: 2, mastery_version: 2, interleave_version: 2, challenge_version: 2,
   home_version: 1, path_version: 1,
+  // 部署自证：模块指纹 + 文件清单（verify.js 据此重算比对）
+  modules_hash: MODULES_HASH, modules: MODULE_FILES,
+  // 限流键来源：xff = 信任反代转发的 XFF；socket = 只按对端地址（反代后等于全局限流）
+  rate_limit_key: TRUSTED_PROXIES.length ? 'xff' : 'socket',
+  llm_allowlist: LLM_ALLOWED_HOSTS.length ? 'on' : 'off',
 });
 
 // 鉴权
@@ -1630,6 +1730,11 @@ routes['POST /api/domains/:id/build'] = async (req, res, m) => {
     if (name && points.length) cleaned.push({ name, points });
   }
   if (!cleaned.length) return json(res, 502, { error: '拆解失败：模型输出的知识清单为空' });
+  // 重建会清空该领域已有的题目与全部练习记录：有数据时必须显式确认，不许静默删
+  const doomed = countDomainData(domainId);
+  if (doomed.total > 0 && b.confirm_replace !== true && b.confirm_replace !== 'true') {
+    return json(res, 409, { error: '重建会清空该领域已有的题目与练习记录，确认后重试', purged: doomed, need: 'confirm_replace' });
+  }
   const nodes = transaction(() => {
     purgeNodes(domainId);
     for (const facet of cleaned) {
@@ -1642,7 +1747,7 @@ routes['POST /api/domains/:id/build'] = async (req, res, m) => {
     db.prepare("UPDATE domain SET status = 'ready' WHERE id = ?").run(domainId);
     return db.prepare('SELECT * FROM node WHERE domain_id = ? ORDER BY parent_id NULLS FIRST, id').all(domainId);
   });
-  json(res, 200, { ok: true, facets: cleaned, nodes });
+  json(res, 200, { ok: true, facets: cleaned, nodes, purged: doomed });
 };
 
 // 跨领域出题候选：全领域 active 节点，带领域名与所属知识面，前端按领域分组选择
@@ -1796,7 +1901,8 @@ routes['GET /api/questions/:id'] = (req, res, m) => {
   json(res, 200, { question: publicQuestion(q) });
 };
 
-// 题目清单：供批量润色脚本按领域/知识点枚举题目（含答案，仅登录用户可读）
+// 题目清单：供批量润色脚本按领域/知识点枚举题目。
+// 答案与解析默认不出站（与单题接口同一条脱敏出口），脚本确实需要时显式带 with_answer=1。
 routes['GET /api/questions'] = (req, res) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
   const sp = new URL(req.url, 'http://localhost').searchParams;
@@ -1814,7 +1920,10 @@ routes['GET /api/questions'] = (req, res) => {
   if (domainId) { where.push('n.domain_id = ?'); args.push(domainId); }
   const sql = `SELECT q.*, n.name AS node_name FROM question q JOIN node n ON n.id = q.node_id
     ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY q.id LIMIT ? OFFSET ?`;
-  const items = db.prepare(sql).all(...args, limit, offset).map(normalizeQuestion);
+  // 脱敏只有一个出口：publicQuestion。清单接口也必须走它，否则「作答前不给答案」就漏在这里。
+  const withAnswer = sp.get('with_answer') === '1';
+  const items = db.prepare(sql).all(...args, limit, offset)
+    .map(q => (withAnswer ? normalizeQuestion(q) : publicQuestion(q)));
   json(res, 200, { items });
 };
 
@@ -2228,7 +2337,18 @@ routes['POST /api/attempts'] = async (req, res) => {
   const isOrder = q.type === 'order';
   const answerGiven = text(b.answer, isOrder ? 4000 : 500);
   const durationMs = intIn(b.duration_ms, 0, 86400000, 0);
-  const orderInfo = isOrder ? orderResult(parseOrderAnswer(answerGiven), parseOrderAnswer(q.answer)) : null;
+  const givenOrder = isOrder ? parseOrderAnswer(answerGiven) : null;
+  const correctOrder = isOrder ? parseOrderAnswer(q.answer) : null;
+  // 必须交出一个完整答案才能换回正确答案：空答案或半截排序会变成「看答案」的旁路，
+  // 还会顺手把错题本、掌握度和复习计划一起污染。
+  if (isOrder) {
+    if (!givenOrder.length || givenOrder.length !== correctOrder.length) {
+      return json(res, 400, { error: '请先把所有步骤排完再提交' });
+    }
+  } else if (!answerGiven.trim()) {
+    return json(res, 400, { error: '请先选择答案再提交' });
+  }
+  const orderInfo = isOrder ? orderResult(givenOrder, correctOrder) : null;
   const isCorrect = isOrder ? (orderInfo.correct ? 1 : 0)
     : (answerIndex(answerGiven, q.options, false) === answerIndex(q.answer, q.options, true) ? 1 : 0);
   const errorTags = cleanTags(b.error_tags);
@@ -2289,7 +2409,9 @@ routes['POST /api/attempts'] = async (req, res) => {
       .run(q.node_id, new Date(Date.now() + interval * 86400000).toISOString(), interval, ease);
 
     if (node) {
-      const avg = db.prepare('SELECT AVG(mastery) AS m FROM node WHERE domain_id = ?').get(node.domain_id);
+      // 领域掌握度只算知识点（叶子）：知识面节点永远没有作答，mastery 恒为 0，
+      // 混进平均值会把口径压低，与 challengeStatus 的「只数叶子」不一致。
+      const avg = db.prepare('SELECT AVG(mastery) AS m FROM node WHERE domain_id = ? AND parent_id IS NOT NULL').get(node.domain_id);
       db.prepare('UPDATE domain SET overall_mastery = ? WHERE id = ?').run(avg?.m || 0, node.domain_id);
     }
     return { mastery: m, masteryState, attemptId: attempt.lastInsertRowid };
@@ -2587,7 +2709,7 @@ routes['GET /api/highlights/export'] = (req, res) => {
 // ---------- 资料（M4）：快照 → 切块 → 摘要 / 清单 / 出题 / 接地问答 ----------
 // 资料库路由已拆到 routes/material.mjs；loadMaterial 仍被资料对话复用
 const materialApi = registerMaterialRoutes(routes, {
-  db, json, authed, readBody, text, intIn, idIn, idReq, now, transaction, limitOrThrow, modelAvailable, llmChat, llmJson, invalidOutput, retrieveChunks, cleanTags, normalizeQuestion, publicQuestion, answerIndex, parseOrderAnswer, autoPolish, mentionsNode, promptMaterialSummarize, promptMaterialList, promptMaterialQuestion, promptMakeQuestion, promptMakeOrderQuestion, promptBridgeQuestion, promptCrossVerify, promptImageDescribe, promptExplain, framingFor, applyPolishedText, scanGenerated, safeParseObject, contentHash, fail, parseTags, splitMaterial, getSetting, parseModelJson, llmConfig, PROMPT_VER, DATA_DIR, arrangeForStore,
+  db, json, authed, readBody, text, intIn, idIn, idReq, now, transaction, limitOrThrow, modelAvailable, llmChat, llmJson, invalidOutput, retrieveChunks, cleanTags, normalizeQuestion, publicQuestion, answerIndex, parseOrderAnswer, autoPolish, mentionsNode, promptMaterialSummarize, promptMaterialList, promptMaterialQuestion, promptMakeQuestion, promptMakeOrderQuestion, promptBridgeQuestion, promptCrossVerify, promptImageDescribe, promptExplain, framingFor, applyPolishedText, scanGenerated, safeParseObject, contentHash, fail, parseTags, splitMaterial, getSetting, parseModelJson, llmConfig, PROMPT_VER, DATA_DIR, arrangeForStore, countDomainData,
 });
 const { loadMaterial, materialPublic } = materialApi;
 
@@ -2682,8 +2804,12 @@ routes['POST /api/memory-cards/generate'] = async (req, res) => {
     const chunks = material ? db.prepare('SELECT * FROM material_chunk WHERE material_id = ? ORDER BY idx').all(material.id) : [];
     const picked = chunks.length ? retrieveChunks(chunks, node.name, 4) : [];
     try {
-      // 批量生成，单条失败不回炉重试（否则一轮变两轮），只要求能解析出 JSON
-      const d = parseModelJson(await llmChat([{ role: 'user', content: promptMemoryCard(node.name, picked) }], { json: true, model: 'fast' }));
+      // 批量生成，单条失败不回炉重试（否则一轮变两轮）；结构校验统一走 llmJson
+      const d = await llmJson([{ role: 'user', content: promptMemoryCard(node.name, picked) }], {
+        opts: { model: 'fast' },
+        tries: 1,
+        validate: (x) => { if (!x || typeof x !== 'object' || Array.isArray(x)) invalidOutput('记忆卡输出不是对象'); },
+      });
       const room = text(d.room, 80).trim(), hook = text(d.hook, 120).trim(), cue = text(d.cue, 160).trim();
       let answer = text(d.answer, 400).trim();
       if (!room || !cue || !answer) continue;
@@ -2693,7 +2819,7 @@ routes['POST /api/memory-cards/generate'] = async (req, res) => {
       const r = db.prepare('INSERT OR IGNORE INTO memory_card (node_id, material_id, room, hook, cue, answer, source_chunk_ids, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
         .run(node.id, material?.id || null, room, hook, cue, answer, JSON.stringify(chunk ? [chunk.id] : []), now());
       generated += r.changes;
-    } catch { /* 单张失败不影响其他卡片 */ }
+    } catch (e) { console.warn('[qingwen] 记忆卡生成失败', node.name, e.message); }
   }
   json(res, 200, { ok: true, generated, reused });
 };
@@ -2932,9 +3058,12 @@ async function handleRequest(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = url.pathname;
   req._query = Object.fromEntries(url.searchParams.entries());
+  logPeerShapeOnce(req); // 首次见到新的「对端 + 转发头」形态时打一行，便于确认反代有没有透传 XFF
 
-  // 图片资料原图：限制在 DATA_DIR/uploads 内，路径越界直接拒绝
+  // 图片资料原图：限制在 DATA_DIR/uploads 内，路径越界直接拒绝。
+  // 鉴权和其他路由同一条边界：没有 token 一律 401，不因为「不是 /api/」就放行。
   if (pathname.startsWith('/uploads/')) {
+    if (!authed(req)) { res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('401'); return; }
     const root = path.resolve(DATA_DIR, 'uploads');
     const file = path.resolve(root, `.${pathname.slice('/uploads'.length)}`);
     if (file === root || !file.startsWith(root + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {

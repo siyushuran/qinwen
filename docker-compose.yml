@@ -13,6 +13,15 @@ services:
       - PORT=3000
       - DATA_DIR=/app/server/data
       - WEB_DIR=/app/web/dist
+      # 不设 TZ 时容器用 UTC，掌握度的「跨天」判定会把凌晨作答算成前一天
+      - TZ=Asia/Shanghai
+      # 反代后面的限流键：填反代的对端地址（多个用逗号分隔）。留空则按 socket 地址限流，
+      # 反代后所有客户端共用一个桶，8 次失败登录就能锁死真实用户。
+      # 启动后第一条请求会打出后端实际看到的对端与 XFF，据此填这里。
+      - TRUSTED_PROXIES=
+      # 模型 Base URL 白名单（逗号分隔的主机名，支持 *.example.com）。
+      # 留空则除本机回环外不许改 Base URL（存量地址继续可用，但会打警告）。
+      - LLM_ALLOWED_HOSTS=
     volumes:
       - ./server:/app/server            # 后端代码 + SQLite 数据（持久化）
       - ./web/dist:/app/web/dist:ro    # 前端构建产物（只读）

@@ -37,21 +37,12 @@ export function registerPathRoutes(routes, ctx) {
     let cards = PATH_FALLBACK_CARDS.map(([question, dimension], i) => ({ idx: i + 1, dimension, question, why: '' }));
     let fallback = true;
     if (modelAvailable()) {
+      // 诊断卡只生成一次：generateCardText 内部就是「出卡 → 文案护栏 → 不过关退回通用卡」，
+      // 这里不再自己先调一遍模型（那一次的结果从来没被用过）。
       try {
-        const out = await llmJson([{ role: 'user', content: promptPathCards(d.name, c.nodes, c.summary) }], {
-          opts: { model: 'fast' },
-          validate: (x) => { if (!x || typeof x !== 'object' || !Array.isArray(x.cards)) invalidOutput('诊断卡缺少 cards'); },
-        });
-        const raw = Array.isArray(out?.cards) ? out.cards : [];
-        const cleaned = PATH_DIMENSIONS.map((dim, i) => {
-          const r = raw.find(x => Number(x?.idx) === i + 1) || {};
-          const q = text(r.question, 60).trim();
-          return { idx: i + 1, dimension: dim, question: q || PATH_FALLBACK_CARDS[i][0], why: text(r.why, 60).trim() };
-        });
-        // 文案护栏：生成的问法和理由过一遍禁令，命中就重写一次，仍命中退回通用卡
         const guard = await generateCardText(d, c);
         cards = guard.cards; fallback = guard.fallback;
-      } catch { /* 模型输出不合规就降级到通用卡 */ }
+      } catch (e) { console.warn('[qingwen] 诊断卡生成失败，降级到通用卡', e.message); }
     }
     transaction(() => {
       db.prepare('DELETE FROM diagnosis_card WHERE domain_id = ? AND content_hash = ?').run(d.id, c.hash);
@@ -116,7 +107,11 @@ export function registerPathRoutes(routes, ctx) {
     let content;
     // 文案护栏：所有给用户看的字段过一遍禁令，命中就重写一次
     try {
-      const make = async () => safeParseObject(await llmChat([{ role: 'user', content: prompt }], { json: true, model: 'fast' }));
+      const make = async () => llmJson([{ role: 'user', content: prompt }], {
+        opts: { model: 'fast' },
+        tries: 1, // 外层还有一次护栏重写，这里不重复重试
+        validate: (x) => { if (!x || typeof x !== 'object' || Array.isArray(x)) invalidOutput('产物不是对象'); },
+      });
       const checked = await generateCheckedText(make, PATH_TEXT_FIELDS);
       content = checked.out;
     } catch { return json(res, 502, { error: '生成失败：模型输出不可用，请重试' }); }

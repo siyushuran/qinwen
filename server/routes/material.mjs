@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 // 资料对话（SSE 流式）仍留在 server.mjs，避免把流式处理混进来。
 export function registerMaterialRoutes(routes, ctx) {
   const {
-    db, json, authed, readBody, text, intIn, idIn, idReq, now, transaction, limitOrThrow, modelAvailable, llmChat, llmJson, invalidOutput, retrieveChunks, cleanTags, normalizeQuestion, publicQuestion, answerIndex, parseOrderAnswer, autoPolish, mentionsNode, promptMaterialSummarize, promptMaterialList, promptMaterialQuestion, promptMakeQuestion, promptMakeOrderQuestion, promptBridgeQuestion, promptCrossVerify, promptImageDescribe, promptExplain, framingFor, applyPolishedText, scanGenerated, safeParseObject, contentHash, fail, parseTags, splitMaterial, getSetting, parseModelJson, llmConfig, PROMPT_VER, DATA_DIR, arrangeForStore,
+    db, json, authed, readBody, text, intIn, idIn, idReq, now, transaction, limitOrThrow, modelAvailable, llmChat, llmJson, invalidOutput, retrieveChunks, cleanTags, normalizeQuestion, publicQuestion, answerIndex, parseOrderAnswer, autoPolish, mentionsNode, promptMaterialSummarize, promptMaterialList, promptMaterialQuestion, promptMakeQuestion, promptMakeOrderQuestion, promptBridgeQuestion, promptCrossVerify, promptImageDescribe, promptExplain, framingFor, applyPolishedText, scanGenerated, safeParseObject, contentHash, fail, parseTags, splitMaterial, getSetting, parseModelJson, llmConfig, PROMPT_VER, DATA_DIR, arrangeForStore, countDomainData,
   } = ctx;
 
 function loadMaterial(id) {
@@ -190,6 +190,15 @@ routes['POST /api/materials/:id/build'] = async (req, res, m) => {
       .run(domainName, 'material', 'ready', levelDesc, now(), key);
     domainId = Number(r.lastInsertRowid);
   }
+  // 复用已关联的领域时，拆解会清空该领域已有的题目与全部练习记录：有数据必须显式确认，
+  // 否则资料详情页再点一次「按资料拆清单」就静默删掉全部学习历史。
+  const doomed = countDomainData(domainId);
+  if (doomed.total > 0 && b.confirm_replace !== true && b.confirm_replace !== 'true') {
+    return json(res, 409, {
+      error: '这份资料已关联领域，重新拆解会清空该领域已有的题目与练习记录，确认后重试',
+      purged: doomed, need: 'confirm_replace',
+    });
+  }
   const nodes = transaction(() => {
     const old = db.prepare('SELECT id FROM node WHERE domain_id = ?').all(domainId).map(r => r.id);
     const ph = old.map(() => '?').join(',');
@@ -216,7 +225,7 @@ routes['POST /api/materials/:id/build'] = async (req, res, m) => {
     db.prepare('UPDATE material SET domain_id = ? WHERE id = ?').run(domainId, material.id);
     return db.prepare('SELECT * FROM node WHERE domain_id = ? ORDER BY parent_id NULLS FIRST, id').all(domainId);
   });
-  json(res, 200, { ok: true, domain_id: domainId, facets: cleaned, nodes });
+  json(res, 200, { ok: true, domain_id: domainId, facets: cleaned, nodes, purged: doomed });
 };
 routes['POST /api/materials/:id/questions'] = async (req, res, m) => {
   if (!authed(req)) return json(res, 401, { error: '未登录' });
@@ -245,8 +254,11 @@ routes['POST /api/materials/:id/questions'] = async (req, res, m) => {
       const prompt = wantOrder
         ? promptMakeOrderQuestion(node.name, node.cognitive_level, difficulty, interests, picked)
         : promptMaterialQuestion(node.name, node.cognitive_level, difficulty, picked, interests, framingFor(difficulty, framingCount + i));
-      // 批量出题，单道失败跳过即可，不回炉重试（否则一轮变两轮）
-      const q = parseModelJson(await llmChat([{ role: 'user', content: prompt }], { json: true }));
+      // 批量出题，单道失败跳过即可，不回炉重试（否则一轮变两轮）；结构校验统一走 llmJson
+      const q = await llmJson([{ role: 'user', content: prompt }], {
+        tries: 1,
+        validate: (x) => { if (!x || typeof x !== 'object' || typeof x.stem !== 'string' || !x.stem.trim()) invalidOutput('题目缺少题干'); },
+      });
       if (!q || typeof q.stem !== 'string' || !q.stem.trim()) throw new Error('invalid stem');
       let type, options, answer;
       if (wantOrder) {

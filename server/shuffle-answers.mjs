@@ -127,7 +127,7 @@ const after = distribution(afterRows);
 console.log(`重排后：${after.text}`);
 console.log(`已更新 ${changed} 题${limit > 0 ? `（本次只处理前 ${limit} 题）` : ''}`);
 if (skipped.size) {
-  const label = { order: '排序题', 'inline-letter-list': '含行内字母清单', 'answer-not-found': '答案定位失败', 'too-few-options': '选项不足' };
+  const label = { order: '排序题', 'inline-letter-list': '含行内字母清单', 'bare-letter-ref': '解析含裸字母引用（重排会指错）', 'answer-not-found': '答案定位失败', 'too-few-options': '选项不足' };
   console.log('按规则保序：' + [...skipped.entries()].map(([k, n]) => `${label[k] || k} ${n}`).join('，'));
 }
 const moved = after.total - before.total;

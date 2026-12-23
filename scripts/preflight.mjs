@@ -28,6 +28,16 @@ const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
 const TEXT_EXT = new Set(['.mjs', '.js', '.jsx', '.css', '.md', '.json', '.html', '.yml', '.yaml']);
 const SKIP_DIR = /(^|\/)(node_modules|dist|data|__pycache__|\.git)(\/|$)/;
 
+// 后端源码范围：主文件 + 拆出去的路由模块。门禁只看主文件时，路由里的违规永远看不见。
+const routeFiles = () => {
+  const dir = path.join(ROOT, 'server/routes');
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir).filter((f) => f.endsWith('.mjs')).sort().map((f) => `server/routes/${f}`);
+};
+const backendFiles = () => ['server/server.mjs', ...routeFiles()];
+// 注释里提一句不算数，也不能掩盖真违规：先剥注释再匹配
+const stripComments = (src) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^[ \t]*\/\/.*$/gm, '');
+
 /** 版本水印：server 的 build 与 web/index.html 的 meta 必须一致，否则线上无法自证跑的是哪版 */
 function readServerBuild() {
   const m = read('server/server.mjs').match(/build:\s*'([^']+)'/);
@@ -97,12 +107,20 @@ function checkDiffNoise() {
 
 // ---------- C3 单一写入口：掌握度只能由 updateMasteryEvidence 落库 ----------
 function checkSingleWriter() {
-  const src = read('server/server.mjs');
-  const writes = src.split('\n').filter((l) => /UPDATE node SET mastery/.test(l) && !/^\s*(\/\/|\*)/.test(l));
-  if (writes.length === 1) add('PASS', 'C3', '掌握度只有一个写入口');
+  // 匹配整条语句而不是固定字面量：列序变化（SET status=?, mastery=?）与换行都算写入口
+  const re = /UPDATE\s+node\s+SET[^;]*\bmastery\b/gi;
+  let total = 0;
+  const bad = [];
+  for (const f of backendFiles()) {
+    const hits = stripComments(read(f)).match(re) || [];
+    total += hits.length;
+    const allowed = f === 'server/server.mjs' ? 1 : 0;
+    if (hits.length > allowed) bad.push(`${f}×${hits.length}`);
+  }
+  if (total === 1 && !bad.length) add('PASS', 'C3', '掌握度只有一个写入口');
   else {
     add('FAIL', 'C3', '掌握度写入口必须唯一',
-      `发现 ${writes.length} 处 UPDATE node SET mastery；只能留在 updateMasteryEvidence 内，否则两张账会互相覆盖（H1 事故）`);
+      `${bad.join('; ') || `共 ${total} 处`}；只能留在 updateMasteryEvidence 内，否则两张账会互相覆盖（H1 事故）`);
   }
 }
 
@@ -186,15 +204,17 @@ function checkDeployReady() {
 
 // ---------- C10 参数语义：ID 不许用会钳制的 intIn ----------
 function checkIdParams() {
-  const src = read('server/server.mjs');
   const bad = [];
-  src.split('\n').forEach((line, i) => {
-    if (/^\s*(\/\/|\*)/.test(line)) return;
-    for (const m of line.matchAll(/intIn\(\s*([^,]+),/g)) {
-      const arg = m[1].trim();
-      if (/(^|\W)id$/.test(arg) || /_id$/.test(arg) || /\.id$/.test(arg)) bad.push(`L${i + 1} ${arg}`);
-    }
-  });
+  for (const f of backendFiles()) {
+    read(f).split('\n').forEach((line, i) => {
+      if (/^\s*(\/\/|\*)/.test(line)) return;
+      for (const m of line.matchAll(/intIn\(\s*([^,]+),/g)) {
+        const arg = m[1].trim();
+        // 下划线、点号、驼峰三种 ID 写法都要认（nodeId 以前会漏过去）
+        if (/(?:^|[^A-Za-z])id$|_id$|\.id$|[a-z]Id$/.test(arg)) bad.push(`${f}:${i + 1} ${arg}`);
+      }
+    });
+  }
   if (bad.length) {
     add('FAIL', 'C10', 'ID 参数不能用 intIn', `${bad.slice(0, 6).join('; ')}${bad.length > 6 ? ` 等 ${bad.length} 处` : ''}；ID 用 idIn/idReq，量值才用 intIn`);
   } else add('PASS', 'C10', 'ID 参数已全部走严格校验');
@@ -221,12 +241,18 @@ function checkRequestGuard() {
 
 // ---------- C12 模型输出必须走统一校验层 ----------
 function checkModelOutput() {
-  const src = read('server/server.mjs');
-  const bad = src.split('\n')
-    .map((l, i) => ({ l, i: i + 1 }))
-    .filter(({ l }) => /JSON\.parse\(\s*(await\s+llmChat|content\s*\))/.test(l))
-    .map(({ i }) => `L${i}`);
-  if (bad.length) add('FAIL', 'C12', '模型输出要过 llmJson', `${bad.join(', ')} 直接 JSON.parse；会丢掉结构校验与重试`);
+  // 只允许 llmJson 内部消费 llmChat 的原始输出；parseModelJson / safeParseObject 包装同样算绕过
+  const bad = [];
+  for (const f of backendFiles()) {
+    const lines = read(f).split('\n');
+    let inLlmJson = false;
+    lines.forEach((l, i) => {
+      if (/^\s*async function llmJson\(/.test(l)) { inLlmJson = true; return; }
+      if (inLlmJson) { if (/^\}/.test(l)) inLlmJson = false; return; }
+      if (/(JSON\.parse|parseModelJson|safeParseObject)\s*\(\s*await\s+llmChat/.test(l)) bad.push(`${f}:${i + 1}`);
+    });
+  }
+  if (bad.length) add('FAIL', 'C12', '模型输出要过 llmJson', `${bad.join(', ')} 直接消费 llmChat 的原始输出；会丢掉结构校验与重试`);
   else add('PASS', 'C12', '模型输出统一走 llmJson');
 }
 

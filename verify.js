@@ -16,6 +16,7 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const target = process.argv[2] || 'http://127.0.0.1:3000';
 const webDir = process.argv[3] || path.join(__dirname, 'web', 'dist');
@@ -100,24 +101,58 @@ const buildOf = (html) => {
     problems.push(`版本不一致：页面=${servedBuild} 后端=${healthBuild}（前端或后端有一个没部署成功）`);
   }
 
+  // 模块指纹：build 水印只覆盖 server.mjs + index.html，
+  // NAS 上传成旧的 server/routes/ 或 option-order.mjs 时只有指纹能看出来。
+  // 算法与 server.mjs 的 modulesFingerprint 一致：每个「相对名 + 文件字节」依次喂进 sha256，取前 16 位。
+  const moduleList = Array.isArray(healthJson && healthJson.modules) ? healthJson.modules : null;
+  if (!moduleList) {
+    problems.push('线上 /api/health 没有 modules 指纹（部署的是旧版本后端）');
+  } else {
+    const h = crypto.createHash('sha256');
+    for (const f of moduleList) {
+      h.update(f);
+      const p = path.join(__dirname, 'server', f);
+      h.update(fs.existsSync(p) ? fs.readFileSync(p) : 'missing');
+    }
+    const localModules = h.digest('hex').slice(0, 16);
+    if (healthJson.modules_hash !== localModules) {
+      problems.push(`后端模块指纹不一致（线上 ${healthJson.modules_hash} / 本地 ${localModules}）→ server/routes/、option-order.mjs、text-guard.mjs 有没传、传截断或还是旧版本的`);
+    }
+  }
+
+  // 信任边界只提示、不判失败：是否在反代后面由部署方确认
+  const notes = [];
+  if (healthJson && healthJson.rate_limit_key === 'socket') {
+    notes.push('限流键=socket（未配置 TRUSTED_PROXIES）；线上有反代时所有客户端共用一个桶，8 次失败登录即可锁死真实用户');
+  }
+  if (healthJson && healthJson.llm_allowlist === 'off') {
+    notes.push('模型 Base URL 白名单未开启（LLM_ALLOWED_HOSTS 为空）：存量地址可用，但改 Base URL 会被拒');
+  }
+
   const summary = {
     target,
     served_build: servedBuild,
     health_build: healthBuild || null,
     served_assets: servedRefs,
+    modules_hash: (healthJson && healthJson.modules_hash) || null,
     problems,
+    notes,
     ok: problems.length === 0,
   };
 
   console.log(`目标：${target}`);
   for (const [p, s, b] of rows) console.log(`  ${String(s).padEnd(4)} ${String(b).padStart(8)}B  ${p}`);
-  console.log(`\n页面版本=${servedBuild || '?'}  后端版本=${healthBuild || '?'}`);
+  console.log(`\n页面版本=${servedBuild || '?'}  后端版本=${healthBuild || '?'}  模块指纹=${(healthJson && healthJson.modules_hash) || '?'}`);
+  if (notes.length) {
+    console.log('\n提示（不影响验收结论）：');
+    notes.forEach((n) => console.log('  · ' + n));
+  }
 
   if (problems.length) {
     console.log('\n验收失败：');
     problems.forEach((p, i) => console.log(`  ${i + 1}. ${p}`));
   } else {
-    console.log('\n验收通过：线上 HTML 与它引用的资源自洽，版本一致。');
+    console.log('\n验收通过：线上 HTML 与它引用的资源自洽，版本一致，后端模块指纹与本地一致。');
   }
 
   if (outFile) {

@@ -134,15 +134,17 @@ try {
   assert(verify.status === 200 && verify.data.items.length === 1, '交叉核验未过滤伪引用：' + JSON.stringify(verify.data));
   assert(verify.data.items[0].note.startsWith('文章称'), '交叉核验未标注文章口径');
 
-  // 图片资料：视觉描述 → 资料切块 → 原图静态可访问
+  // 图片资料：视觉描述 → 资料切块 → 原图必须鉴权（与其它出站数据同一条边界）
   const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==';
   const img = await call('/api/materials/image', { method: 'POST', token, body: { image: png, title: '流程图截图', hint: '学习步骤' } });
   assert(img.status === 200 && img.data.material.source_type === 'image', '图片资料入库失败：' + JSON.stringify(img.data));
   assert(img.data.image_url?.startsWith('/uploads/'), '图片原图地址缺失');
   const detail = await call(`/api/materials/${img.data.material.id}`, { token });
   assert(detail.data.chunks.some(c => c.content.includes('看动画')), '图片描述未切块入库');
-  const imgResp = await fetch(base + img.data.image_url);
-  assert(imgResp.status === 200 && (imgResp.headers.get('content-type') || '').includes('image/png'), '原图静态访问失败');
+  const anonImg = await fetch(base + img.data.image_url);
+  assert(anonImg.status === 401, `原图匿名访问应被拒绝，实际 ${anonImg.status}`);
+  const imgResp = await fetch(base + img.data.image_url, { headers: { Authorization: `Bearer ${token}` } });
+  assert(imgResp.status === 200 && (imgResp.headers.get('content-type') || '').includes('image/png'), '原图带 token 访问失败');
 
   console.log('PHASE2 OK: 排序题/记忆宫殿/交叉核验/图片资料全部通过');
 } finally {

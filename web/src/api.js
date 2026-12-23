@@ -14,18 +14,21 @@ export async function api(path, options = {}) {
   if (!resp.ok) {
     const err = new Error((data && data.error) || `请求失败（${resp.status}）`);
     err.status = resp.status;
+    err.data = data; // 供调用方读结构化细节（如 409 返回的 purged 统计）
     throw err;
   }
   return data;
 }
 
 // SSE 流式追问（POST + ReadableStream，EventSource 不支持 POST，这里手动解析）
-export async function streamChat(payload, onDelta, onDone, onError) {
+// signal：切题/卸载时由调用方 abort，被中断的流不再回调 onDone/onError
+export async function streamChat(payload, onDelta, onDone, onError, signal) {
   try {
     const resp = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getToken()}` },
       body: JSON.stringify(payload),
+      signal,
     });
     if (!resp.ok || !resp.body) throw new Error('无法开启对话');
     const reader = resp.body.getReader();
@@ -34,6 +37,7 @@ export async function streamChat(payload, onDelta, onDone, onError) {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
+      if (signal?.aborted) return;
       buf += decoder.decode(value, { stream: true });
       let idx;
       while ((idx = buf.indexOf('\n\n')) >= 0) {
@@ -51,8 +55,10 @@ export async function streamChat(payload, onDelta, onDone, onError) {
         }
       }
     }
+    if (signal?.aborted) return;
     onDone();
   } catch (e) {
+    if (signal?.aborted || e?.name === 'AbortError') return; // 主动中断不算失败
     onError(e);
   }
 }

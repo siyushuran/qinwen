@@ -23,6 +23,18 @@ const INLINE_LIST_RE = /^[ \t]*[A-F][.、)．]/m;
 // 避免把「A 股」「维生素 B」这类正常文字改坏。
 const LETTER_REF_RE = /(选项|答案[是为]?|选)\s*([A-F])(?![A-Za-z0-9])/g;
 
+// 句首或分句后的裸字母（「B 把利息计入本金」）：和「A 股」「维生素 B」这类正常词无法区分，
+// 重排后必然指错，而字母重写只覆盖带关键词的引用。命中就放弃这一题的位置均衡。
+const BARE_LETTER_RE = /(?:^|[。；，、：！？\n])\s*([A-F])(?![A-Za-z0-9])/g;
+
+export function hasBareLetterRef(text, optionCount) {
+  for (const m of String(text ?? '').matchAll(BARE_LETTER_RE)) {
+    const idx = LETTERS.indexOf(m[1]);
+    if (idx >= 0 && idx < optionCount) return true;
+  }
+  return false;
+}
+
 export function isTailOption(text) {
   const s = String(text ?? '').trim();
   return s.length > 0 && s.length <= 20 && TAIL_RE.test(s);
@@ -118,6 +130,7 @@ export function arrangeQuestion(q, pick) {
   const answer = options[idx];
 
   if (hasInlineLetterList(`${stem}\n${explanation}`)) return { ...base, answer, reason: 'inline-letter-list' };
+  if (hasBareLetterRef(`${stem}\n${explanation}`, options.length)) return { ...base, answer, reason: 'bare-letter-ref' };
 
   const items = options.map((text, oldIndex) => ({ text, oldIndex }));
   const tail = items.filter((it) => isTailOption(it.text));

@@ -38,7 +38,12 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
   const [hintLevel, setHintLevel] = useState(1);
   const [stance, setStance] = useState(''); // 提问前先写自己的思路，作为批改依据
   const [chatMode, setChatMode] = useState('hint'); // hint | feynman（我讲一遍，AI 只挑漏洞）
+  // 在途的追问流：切题/卸载必须中断它，否则旧答案会写进新题面板，streaming 还会把按钮卡住
+  const chatAbortRef = useRef(null);
   const resetChatState = () => {
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    setStreaming(false);
     setChat([]); setHintLevel(1); setStance(''); setChatMode('hint'); setChatInput('');
   };
   const [theory, setTheory] = useState(null); // 当前知识点的理论卡，按需加载
@@ -123,6 +128,8 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
     } catch (e) { toast(e.message, 'err'); }
   };
   useEffect(() => { loadDomain(); loadHighlights(); }, [domainId, focusNode, focusQuestion]);
+  // 离开页面时中断在途的追问流，别让它继续往已卸载的组件写状态
+  useEffect(() => () => { chatAbortRef.current?.abort(); }, []);
 
   const loadAdvice = (nodeId) => {
     if (!nodeId) return Promise.resolve(null);
@@ -320,15 +327,28 @@ export default function Learn({ domainId, focusNode, focusQuestion, mode }) {
       payload.hint_level = level;
       if (stance.trim()) payload.stance = stance.trim();
     }
+    // 每次追问一条流：切题时 resetChatState 会 abort 它，回调里再按身份兜一层，
+    // 避免在途的旧流把上一题的回答写进新题面板。
+    const ctrl = new AbortController();
+    chatAbortRef.current = ctrl;
+    const live = () => chatAbortRef.current === ctrl;
     await streamChat(
       payload,
-      (delta) => { acc += delta; setChat([...next, { role: 'assistant', content: acc }]); },
+      (delta) => { if (!live()) return; acc += delta; setChat([...next, { role: 'assistant', content: acc }]); },
       () => {
+        if (!live()) return;
+        chatAbortRef.current = null;
         setStreaming(false);
         // 讲完一遍就退回普通追问，避免下一句又被当成讲解去诊断
         if (feynman) setChatMode('hint');
       },
-      (e) => { setStreaming(false); toast(`追问失败：${e.message}`, 'err'); }
+      (e) => {
+        if (!live()) return;
+        chatAbortRef.current = null;
+        setStreaming(false);
+        toast(`追问失败：${e.message}`, 'err');
+      },
+      ctrl.signal,
     );
   };
   // 提示升级：不给按钮就没法逐级放开，但每级都要用户自己点一次
